@@ -1,0 +1,205 @@
+"""market-visualizer live server. Runs the same metric engine as the replay builder (engine.py) on a stream of
+1-second bars and pushes a snapshot of every stock to the browser every 5 seconds over a WebSocket.
+
+Sources
+  --source massive-delayed  Massive WebSocket per-second aggregates (A.*) at wss://delayed.massive.com/stocks.
+                            Alex's Massive plan includes this 15-minute-delayed feed; the real-time socket answers
+                            "You don't have access real-time data". Before streaming, today's session so far is
+                            back-filled from Massive REST 1-second aggregates so the engine and the browser start warm.
+  --source massive-realtime wss://socket.massive.com/stocks (needs a real-time plan).
+  --source replay           Re-streams a recorded day's 1-second bars from data/raw/sec at --speed x real time.
+Options: no real-time options source is wired, so the latest OPRA-derived snapshot in data/derived/options_<day>.npz is
+sent with its age in seconds.
+Usage: python scripts/live_server.py --source massive-delayed [--tickers AAPL,MSFT] [--port 8765]
+Key: MASSIVE_API_KEY from MASSIVE_ENV or /home/box/secrets/massive.env (never printed or sent)."""
+import argparse, asyncio, collections, datetime as dt, glob, gzip, json, os, pathlib, sys, time
+from concurrent.futures import ThreadPoolExecutor
+import numpy as np, pandas as pd, websockets
+R = pathlib.Path(__file__).resolve().parents[1]; sys.path.insert(0, str(R / "scripts"))
+from engine import Engine, STEPS_PER_DAY
+import s03_baseline as B
+ET = "America/New_York"
+
+def key():
+    p = os.environ.get("MASSIVE_ENV", "/home/box/secrets/massive.env")
+    return [l.split("=", 1)[1].strip().strip('"') for l in open(p) if l.startswith("MASSIVE_API_KEY=")][0]
+
+def r4(a, nd=5):
+    return [None if not np.isfinite(x) else float(f"{x:.{nd}g}") for x in np.asarray(a, float)]
+
+class Hub:
+    def __init__(self, u, day, base, delayed):
+        self.u, self.day, self.delayed = u, day, delayed
+        self.N = len(u); self.tick = u.ticker.tolist(); self.ix = {t: i for i, t in enumerate(self.tick)}
+        self.open_ms = int(pd.Timestamp(day + " 09:30", tz=ET).value // 10**6)
+        groups = sorted(u.industry_group.unique()); gmap = {g: k for k, g in enumerate(groups)}
+        self.g = u.industry_group.map(gmap).values
+        sh = u.shares.values.astype(float)
+        self.sh = np.where(np.isfinite(sh), sh, np.nan)
+        self.prev = base["prev_close"]; w = self.sh * self.prev; w = np.where(np.isfinite(w), w, np.nanmedian(w))
+        self.capw = np.where(np.isfinite(self.sh * self.prev), self.sh * self.prev, 0)
+        self.eng = Engine(self.g, w, base["base_var5"], B.seed_corr(base["r1"], self.g, w))
+        self.bars = [collections.deque(maxlen=900) for _ in range(self.N)]   # (start_ms, close)
+        self.spy = collections.deque(maxlen=900); self.spy_prev = base.get("spy_prev", np.nan)
+        self.next_grid = self.open_ms + 5000; self.latest = 0; self.frames = []; self.clients = set()
+        self.opt = load_options(self.tick, base["rv20"])
+        models = {}
+        mf = R / "data/derived/drive_models.json"
+        if mf.exists():
+            for f in json.loads(mf.read_text()):
+                t = f["name"].split(" ")[0]
+                if t not in models or f["modified"] > models[t]["modified"]: models[t] = f
+        alias = {"GOOG": "GOOGL", "FOX": "FOXA", "NWS": "NWSA"}
+        self.meta = dict(project="market-visualizer", kind="live", day=day, open_ms=self.open_ms, step_ms=5000, T=STEPS_PER_DAY, N=self.N,
+            tickers=self.tick, names=u.name.tolist(), sector=u.sector.tolist(), group=self.g.tolist(), groups=groups,
+            group_codes=[int(u[u.industry_group == x].ig_code.iloc[0]) for x in groups], shares=r4(self.sh, 8), prev_close=r4(self.prev, 8),
+            rv20=r4(base["rv20"]), spy_prev=float(self.spy_prev), delayed=delayed,
+            model_links=[(models.get(t) or models.get(alias.get(t, "")) or {}).get("link") for t in self.tick],
+            options=None if self.opt is None else dict(day=self.opt["day"], note="last OPRA-derived snapshot, not live"))
+
+    def on_bar(self, sym, s, c):
+        if sym == "SPY": self.spy.append((s, c))
+        i = self.ix.get(sym)
+        if i is not None: self.bars[i].append((s, c))
+        self.latest = max(self.latest, s + 1000)
+
+    def price_at(self, dq, grid):
+        p = np.nan
+        for s, c in reversed(dq):
+            if s + 1000 <= grid: p = c; break
+        return p
+
+    def step_until(self, upto):
+        out = []
+        while self.next_grid <= min(upto, self.open_ms + STEPS_PER_DAY * 5000):
+            grid = self.next_grid
+            P = np.array([self.price_at(d, grid) for d in self.bars])
+            k = (grid - self.open_ms) // 5000 - 1
+            res = self.eng.step(P, int(k * 5 // 60))
+            pf = res["price"]
+            dayret = np.where(np.isfinite(pf / self.prev), pf / self.prev - 1, 0)
+            idx = float((dayret * self.capw).sum() / self.capw.sum())
+            fr = dict(type="frame", k=int(k), t=int(grid), price=r4(pf, 7), tick=r4(res["tick"], 3), relvol=r4(res["relvol"], 3), vol=r4(res["vol"], 3),
+                      vov=r4(res["vov"], 3), corr=r4(res["corr"], 3), idx_ret=idx, spy=self.price_at(self.spy, grid))
+            if not np.isfinite(fr["spy"]): fr["spy"] = None
+            if self.opt is not None:
+                fr["opt"] = dict(age=(grid - self.opt["t_ms"]) / 1000, **{k2: self.opt[k2] for k2 in ("iv60", "iv30", "skew", "term", "ivrv")})
+            self.frames.append(fr); out.append(fr); self.next_grid += 5000
+        return out
+
+def load_options(tick, rv20):
+    fs = sorted(glob.glob(str(R / "data/derived/options_*.npz")))
+    if not fs: return None
+    o = np.load(fs[-1], allow_pickle=True); day = fs[-1].split("_")[-1][:10]
+    pos = {t: j for j, t in enumerate(o["tickers"])}
+    def last(f):
+        a = o[f]; out = np.full(len(tick), np.nan)
+        for i, t in enumerate(tick):
+            j = pos.get(t)
+            if j is None: continue
+            col = a[:, j]; ok = np.where(np.isfinite(col))[0]
+            if len(ok): out[i] = col[ok[-1]]
+        return out
+    d = {f: last(f) for f in ("iv60", "iv30", "skew", "term")}
+    d["ivrv"] = d["iv60"] / rv20
+    t_ms = int(pd.Timestamp(day + " 09:30", tz=ET).value // 10**6 + (int(o["minutes"][-1]) + 1) * 60000)
+    return dict(day=day, t_ms=t_ms, **{k: r4(v, 4) for k, v in d.items()})
+
+def prepare(day, tickers, backfill):
+    import s02_fetch_massive as F
+    root = R / "data/raw/live" / day
+    d0 = pd.Timestamp(day)
+    mf, mt = str((d0 - pd.Timedelta(days=36)).date()), str((d0 - pd.Timedelta(days=1)).date())
+    jobs = list(tickers) + ["SPY"]
+    with ThreadPoolExecutor(8) as ex:
+        list(ex.map(lambda t: F.one(t, root=root, day=mt, min_from=mf, min_to=mt, kinds=("min", "day"), day_from=str((d0 - pd.Timedelta(days=45)).date())), jobs))
+    sec = {}
+    if backfill:
+        stamp = time.strftime("%H%M%S"); bf = root / f"sec_backfill_{stamp}"
+        with ThreadPoolExecutor(8) as ex:
+            list(ex.map(lambda t: F.one(t, root=bf, day=day, kinds=("sec",)), jobs))
+        for t in jobs:
+            p = bf / "sec" / f"{t}.json.gz"
+            if p.exists(): sec[t] = json.load(gzip.open(p))["results"]
+    B.RAW = root
+    return sec
+
+async def run(args):
+    u = pd.read_csv(R / "data/universe.csv")
+    if args.tickers: u = u[u.ticker.isin(args.tickers.split(","))].reset_index(drop=True)
+    day = args.day or dt.datetime.now(dt.timezone.utc).astimezone(pd.Timestamp.now(tz=ET).tz).strftime("%Y-%m-%d")
+    if args.source == "replay":
+        B.RAW = R / "data/raw"; sec = {}
+        for t in list(u.ticker) + ["SPY"]:
+            p = R / "data/raw/sec" / f"{t}.json.gz"
+            if p.exists(): sec[t] = json.load(gzip.open(p))["results"]
+    else:
+        print("fetching baseline and back-fill from Massive REST ...", flush=True)
+        sec = prepare(day, u.ticker.tolist(), backfill=True)
+    have = [t for t in u.ticker if (B.RAW / "min" / f"{t}.json.gz").exists()]
+    u = u[u.ticker.isin(have)].reset_index(drop=True)
+    base = B.build(u, day)
+    sp = B.load("day", "SPY")
+    if len(sp):
+        sp["d"] = pd.to_datetime(sp.t, unit="ms"); base["spy_prev"] = float(sp[sp.d < pd.Timestamp(day)].c.iloc[-1])
+    hub = Hub(u, day, base, delayed=(args.source == "massive-delayed"))
+    print(f"universe {hub.N} stocks, baseline days {base['days'][0]}..{base['days'][-1]}, options {'from ' + hub.opt['day'] if hub.opt else 'none'}", flush=True)
+    events = sorted(((b["t"], t, b["c"]) for t, rows in sec.items() for b in rows if b["t"] >= hub.open_ms - 3600_000), key=lambda x: x[0])
+
+    async def broadcast(frames):
+        if not frames or not hub.clients: return
+        msgs = [json.dumps(f, separators=(",", ":")) for f in frames]
+        for ws in list(hub.clients):
+            try:
+                for m in msgs: await ws.send(m)
+            except Exception: hub.clients.discard(ws)
+
+    async def handler(ws):
+        hub.clients.add(ws)
+        await ws.send(json.dumps(dict(type="init", meta=hub.meta, history=hub.frames[-args.history:]), separators=(",", ":")))
+        try: await ws.wait_closed()
+        finally: hub.clients.discard(ws)
+
+    server = await websockets.serve(handler, args.host, args.port, max_size=None)
+    print(f"serving ws://{args.host}:{args.port}", flush=True)
+    if args.source == "replay":
+        ei = 0
+        while hub.next_grid <= hub.open_ms + STEPS_PER_DAY * 5000:
+            g = hub.next_grid
+            while ei < len(events) and events[ei][0] + 1000 <= g: hub.on_bar(events[ei][1], events[ei][0], events[ei][2]); ei += 1
+            await broadcast(hub.step_until(g)); await asyncio.sleep(5.0 / args.speed)
+        return
+    # back-fill today's session so far, then stream
+    for s, t, c in events: hub.on_bar(t, s, c)
+    hub.step_until(hub.latest - 1000)
+    print(f"back-filled {len(hub.frames)} frames up to {pd.Timestamp(hub.next_grid - 5000, unit='ms', tz='UTC').tz_convert(ET):%H:%M:%S} ET", flush=True)
+    url = "wss://delayed.massive.com/stocks" if args.source == "massive-delayed" else "wss://socket.massive.com/stocks"
+    subs = ",".join("A." + t for t in list(hub.tick) + ["SPY"])
+    while True:
+        try:
+            async with websockets.connect(url, max_size=None, open_timeout=20) as feed:
+                await feed.recv(); await feed.send(json.dumps({"action": "auth", "params": key()}))
+                auth = json.loads(await feed.recv())
+                if not any(m.get("status") == "auth_success" for m in auth): print("auth failed", auth, flush=True); return
+                await feed.send(json.dumps({"action": "subscribe", "params": subs}))
+                last_emit = time.time()
+                while True:
+                    try: raw = await asyncio.wait_for(feed.recv(), 1.0)
+                    except asyncio.TimeoutError: raw = None
+                    if raw:
+                        for e in json.loads(raw):
+                            if e.get("ev") == "A": hub.on_bar(e["sym"], e["s"], e["c"])
+                            elif e.get("ev") == "status" and e.get("status") == "error": print("feed:", e.get("message"), flush=True)
+                    if time.time() - last_emit >= 5:
+                        last_emit = time.time(); fr = hub.step_until(hub.latest)
+                        await broadcast(fr)
+                        if fr: print(f"frame {fr[-1]['k']} data time {pd.Timestamp(fr[-1]['t'], unit='ms', tz='UTC').tz_convert(ET):%H:%M:%S} ET clients {len(hub.clients)}", flush=True)
+        except Exception as ex:
+            print("feed error, reconnecting:", repr(ex)[:200], flush=True); await asyncio.sleep(5)
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--source", default="massive-delayed", choices=["massive-delayed", "massive-realtime", "replay"])
+    ap.add_argument("--day"); ap.add_argument("--tickers"); ap.add_argument("--speed", type=float, default=10)
+    ap.add_argument("--host", default="127.0.0.1"); ap.add_argument("--port", type=int, default=8765); ap.add_argument("--history", type=int, default=720)
+    asyncio.run(run(ap.parse_args()))

@@ -1,0 +1,17 @@
+# market-visualizer: never commit vendor data, derived replay files, logs or keys
+data/
+output/*.mvz
+output/*.json
+output/*.log
+logs/
+*.mvz
+*.parquet
+*.dbn
+*.dbn.zst
+*.npz
+.env
+*.env
+secrets/
+.secrets/
+__pycache__/
+*.pyc

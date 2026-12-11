@@ -1,0 +1,8 @@
+numpy
+pandas
+scipy
+pyarrow
+websockets>=12
+lxml
+# PC-side OPRA extraction only:
+# databento
