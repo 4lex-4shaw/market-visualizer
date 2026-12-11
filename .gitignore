@@ -15,3 +15,5 @@ secrets/
 .secrets/
 __pycache__/
 *.pyc
+output/*news_hover*.png
+output/*hover_link_stock*.png

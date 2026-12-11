@@ -13,7 +13,8 @@ Sources
                             is refused by that plan. The engine is warmed with the
                             Massive delayed back-fill and the 15-minute gap is skipped in one step.
   --source replay           Re-streams a recorded day's 1-second bars from data/raw/sec at --speed x real time.
-Dollar volume: volume x VWAP of each 1 s bar, summed per GICS sub-industry per 5 s frame (dvg). The Tiingo IEX
+Dollar volume: volume x VWAP of each 1 s bar, summed per stock per 5 s frame (dv).
+Benzinga news: cached headlines for the history window are sent at init and a poller asks Massive's /benzinga/v2/news for new stories every 10 s (needs the Benzinga News add-on). The Tiingo IEX
 last-price feed carries no volume, so turnover there covers only the Massive back-fill.
 Options: no real-time options source is wired, so the latest OPRA-derived snapshot in data/derived/options_<day>.npz is
 sent with its age in seconds.
@@ -93,11 +94,11 @@ class Hub:
             k = (grid - self.open_ms) // 5000 - 1
             res = self.eng.step(P, int(k * 5 // 60))
             pf = res["price"]
-            dv = np.array([self.dv_in(d, grid) for d in self.bars]); dvg = np.zeros(len(self.subs)); np.add.at(dvg, self.sub_of, dv)
+            dv = np.array([self.dv_in(d, grid) for d in self.bars])
             dayret = np.where(np.isfinite(pf / self.prev), pf / self.prev - 1, 0)
             idx = float((dayret * self.capw).sum() / self.capw.sum())
             fr = dict(type="frame", k=int(k), t=int(grid), price=r4(pf, 7), tick=r4(res["tick"], 3), relvol=r4(res["relvol"], 3), vol=r4(res["vol"], 3),
-                      vov=r4(res["vov"], 3), corr=r4(res["corr"], 3), idx_ret=idx, spy=self.price_at(self.spy, grid), dvg=r4(dvg, 6))
+                      vov=r4(res["vov"], 3), corr=r4(res["corr"], 3), idx_ret=idx, spy=self.price_at(self.spy, grid), dv=[int(x) for x in dv])
             if not np.isfinite(fr["spy"]): fr["spy"] = None
             if self.opt is not None:
                 fr["opt"] = dict(age=(grid - self.opt["t_ms"]) / 1000, **{k2: self.opt[k2] for k2 in ("iv60", "iv30", "skew", "term", "ivrv")})
@@ -160,7 +161,17 @@ async def run(args):
     if len(sp):
         sp["d"] = pd.to_datetime(sp.t, unit="ms"); base["spy_prev"] = float(sp[sp.d < pd.Timestamp(day)].c.iloc[-1])
     hub = Hub(u, day, base, delayed=(args.source == "massive-delayed"))
-    hub.hist_b64 = None; hub.hist_dvg_b64 = None
+    hub.hist_b64 = None; hub.hist_dv_b64 = None
+    hub.news = []; hub.news_ids = set(); hub.news_t = 0; hub.news_polled = None
+    try:
+        import s08_fetch_news as NW
+        first_day = (pd.Timestamp(day) - pd.Timedelta(days=45)).strftime("%Y-%m-%d"); k = key()
+        for dd in pd.date_range(first_day, pd.Timestamp(day)): NW.fetch_day(dd.strftime("%Y-%m-%d"), k)   # cached days are skipped; today is refreshed
+        lo = int((pd.Timestamp(day + " 09:30", tz=ET) - pd.Timedelta(days=45)).value // 10**6); hi = int((pd.Timestamp(day + " 16:00", tz=ET)).value // 10**6)
+        hub.news = NW.news_items(hub.tick, lo, hi); hub.news_ids = {n[1] for n in hub.news}; hub.news_t = max([n[0] for n in hub.news] or [0])
+        hub.meta["news_max_tickers"] = NW.MAX_TICKERS; print("benzinga stories loaded", len(hub.news), flush=True)
+    except Exception as ex:
+        print("no news:", repr(ex)[:200], flush=True)
     try:
         import s07_build_history as H
         from s06_fetch_history import sessions
@@ -170,7 +181,7 @@ async def run(args):
             hub.hist_b64 = base64.b64encode(hp.astype(np.float32).tobytes()).decode()
             hub.meta["hist"] = dict(sessions=sess, step_s=60, source="Massive REST 1-second aggregates, 1-minute closes")
             for d in prior: H.build_dv(d, hub.tick + ["SPY"])
-            hub.hist_dvg_b64 = base64.b64encode(H.load_hist_dv(prior, hub.tick, hub.sub_of, len(hub.subs)).astype(np.float32).tobytes()).decode()
+            hub.hist_dv_b64 = base64.b64encode(H.q_dv(H.load_hist_dv(prior, hub.tick)).tobytes()).decode(); hub.meta["dv_lnmax"] = H.LNMAX
             print("history sessions", prior[0], "..", prior[-1], flush=True)
     except Exception as ex:
         print("no history:", repr(ex)[:200], flush=True)
@@ -186,18 +197,26 @@ async def run(args):
                 for m in msgs: await ws.send(m)
             except Exception: hub.clients.discard(ws)
 
+    async def broadcast_any(msg):
+        data = json.dumps(msg, separators=(",", ":"))
+        for ws in list(hub.clients):
+            try: await ws.send(data)
+            except Exception: hub.clients.discard(ws)
+
     async def handler(ws):
         hub.clients.add(ws)
         today = np.array([f["price"] for f in hub.frames], dtype=float) if hub.frames else np.zeros((0, hub.N))
         today = np.where(np.isfinite(today), today, np.nan).astype(np.float32)
-        tdv = np.array([[x if x is not None else 0 for x in f["dvg"]] for f in hub.frames], dtype=np.float32) if hub.frames else np.zeros((0, len(hub.subs)), np.float32)
+        import s07_build_history as H7
+        tdv = H7.q_dv(np.array([f["dv"] for f in hub.frames], dtype=np.float64)) if hub.frames else np.zeros((0, hub.N), np.uint16)
         await ws.send(json.dumps(dict(type="init", meta=hub.meta, history=hub.frames[-args.history:],
-                                      hist_b64=hub.hist_b64, today_b64=base64.b64encode(today.tobytes()).decode(), today_n=int(today.shape[0]), hist_dvg_b64=hub.hist_dvg_b64, today_dvg_b64=base64.b64encode(tdv.tobytes()).decode(),
+                                      hist_b64=hub.hist_b64, today_b64=base64.b64encode(today.tobytes()).decode(), today_n=int(today.shape[0]), hist_dv_b64=hub.hist_dv_b64, today_dv_b64=base64.b64encode(tdv.tobytes()).decode(), news=hub.news,
                                       today_k0=int(hub.frames[0]["k"]) if hub.frames else 0), separators=(",", ":")))
         try: await ws.wait_closed()
         finally: hub.clients.discard(ws)
 
     server = await websockets.serve(handler, args.host, args.port, max_size=None)
+    if args.source != "replay": asyncio.create_task(news_poller(hub, broadcast_any))
     print(f"serving ws://{args.host}:{args.port}", flush=True)
     if args.source == "replay":
         ei = 0
@@ -240,6 +259,26 @@ async def run(args):
                         if fr: print(f"frame {fr[-1]['k']} data time {pd.Timestamp(fr[-1]['t'], unit='ms', tz='UTC').tz_convert(ET):%H:%M:%S} ET clients {len(hub.clients)}", flush=True)
         except Exception as ex:
             print("feed error, reconnecting:", repr(ex)[:200], flush=True); await asyncio.sleep(5)
+
+async def news_poller(hub, send, every=10):
+    """Poll Massive's Benzinga endpoint for new stories and push them to the browsers. Stories reach the endpoint within about a minute of publication."""
+    import s08_fetch_news as NW
+    k = key(); ix = {t: i for i, t in enumerate(hub.tick)}
+    while True:
+        await asyncio.sleep(every)
+        try:
+            since = pd.Timestamp(max(hub.news_t, int(time.time() * 1000) - 3600_000) - 180_000, unit="ms", tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+            rows = await asyncio.get_running_loop().run_in_executor(None, lambda: NW.fetch_range(since, "2099-01-01T00:00:00Z", k))
+            new = []
+            for r in rows:
+                r["ts"] = int(pd.Timestamp(r["published"]).value // 10**6); hub.news_t = max(hub.news_t, r["ts"])
+                if r["benzinga_id"] in hub.news_ids: continue
+                hub.news_ids.add(r["benzinga_id"]); it = NW.to_item(r, ix)
+                if it: new.append(it); hub.news.append(it)
+            hub.news_polled = time.time()
+            if new: await send(dict(type="news", items=new, latest=hub.news_t)); print(f"news +{len(new)} latest {pd.Timestamp(hub.news_t, unit='ms', tz='UTC').tz_convert(ET):%H:%M:%S} ET", flush=True)
+        except Exception as ex:
+            print("news poll error:", repr(ex)[:160], flush=True)
 
 def tiingo_token():
     v = os.environ.get("TIINGO_TOKEN")

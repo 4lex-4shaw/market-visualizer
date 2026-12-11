@@ -7,7 +7,7 @@
   data/derived/hist5s/<day>_dv.npz dv[steps, N] float32 dollar volume traded in each 5 s bucket of the regular session
                                   (sum over the bucket's 1 s bars of volume x bar VWAP; close when VWAP is absent)
   load_hist(days, tickers)        -> (prices [H, N] float32 at 1-minute closes, session list) for the replay file / live server
-  load_hist_dv(days, tickers, sub_of, G) -> dollar volume [H, G] per sub-industry, summed over each minute
+  load_hist_dv(days, tickers)   -> dollar volume [H, N] per stock, summed over each minute (quantise with q_dv for the replay file)
 Usage: python scripts/s07_build_history.py 2026-10-29 2026-12-10"""
 import sys, gzip, json, pathlib, numpy as np, pandas as pd
 R = pathlib.Path(__file__).resolve().parents[1]; sys.path.insert(0, str(R / "scripts"))
@@ -65,20 +65,21 @@ def build_dv(day, tickers):
     np.savez_compressed(p, dv=D.astype(np.float32), tickers=np.array(tickers), steps=S, have=have)
     return p
 
-def dv_by_sub(day, tickers, sub_of, G, per=12):
-    """Dollar volume per sub-industry for one session, summed over blocks of per 5 s buckets -> [steps/per, G]. Needs build_dv first."""
-    z = np.load(OUT / f"{day}_dv.npz", allow_pickle=True)
-    pos = {t: j for j, t in enumerate(z["tickers"])}; D = z["dv"]
-    out = np.zeros((D.shape[0] // per, G), np.float64)
+LNMAX = 25.0   # uint16 log quantisation of dollar volume: q = round(ln(1 + dv) / LNMAX * 65535), relative error 0.04%
+def q_dv(x): return np.round(np.log1p(np.maximum(np.asarray(x, np.float64), 0)) / LNMAX * 65535).astype(np.uint16)
+
+def dv_stock(day, tickers, per=12):
+    """Dollar volume per stock for one session, summed over blocks of per 5 s buckets -> float32 [steps/per, N]. Needs build_dv first."""
+    z = np.load(OUT / f"{day}_dv.npz", allow_pickle=True); pos = {t: j for j, t in enumerate(z["tickers"])}; D = z["dv"]
+    n = (D.shape[0] // per) * per; out = np.zeros((n // per, len(tickers)), np.float32)
     for i, t in enumerate(tickers):
         j = pos.get(t)
-        if j is None: continue
-        col = D[:, j].astype(np.float64)
-        out[:, sub_of[i]] += col[: (len(col) // per) * per].reshape(-1, per).sum(1)
-    return out.astype(np.float32)
+        if j is not None: out[:, i] = D[:n, j].astype(np.float64).reshape(-1, per).sum(1)
+    return out
 
-def load_hist_dv(days, tickers, sub_of, G):
-    return np.concatenate([dv_by_sub(d, tickers, sub_of, G, 12) for d in days], 0)
+def load_hist_dv(days, tickers):
+    """1-minute dollar volume per stock for the given sessions, float32 [H, N], rows aligned with load_hist."""
+    return np.concatenate([dv_stock(d, tickers, 12) for d in days], 0)
 
 def load_hist(days, tickers):
     """1-minute closes (every 12th 5 s close) for the given sessions, columns aligned to tickers (NaN where absent)."""
@@ -90,7 +91,7 @@ def load_hist(days, tickers):
         for i, t in enumerate(tickers):
             j = pos.get(t)
             if j is not None: A[:, i] = C[:, j]
-        rows.append(A); sess.append(dict(day=d, n=int(C.shape[0])))
+        rows.append(A); sess.append(dict(day=d, n=int(C.shape[0]), open_ms=int(pd.Timestamp(d + ' 09:30', tz='America/New_York').value // 10**6)))
     return np.concatenate(rows, 0), sess
 
 if __name__ == "__main__":

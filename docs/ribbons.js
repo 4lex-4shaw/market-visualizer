@@ -8,6 +8,8 @@ const SECTOR_COLORS = { "Information Technology": "#4f8ff7", "Financials": "#36c
   "Communication Services": "#a874f0", "Industrials": "#8fa6bf", "Consumer Staples": "#d9cb4c", "Energy": "#e8653f", "Utilities": "#3cc7c7",
   "Real Estate": "#c28c5c", "Materials": "#86c653" };
 const L = 120, DZ = 72, HY = 24, VH = 7, Y0 = VH + 3, STEPS_DAY = 4680, RECENT = 720, FOCUS_SHARE = 0.22;
+const hotColor = new THREE.Color();
+const NEWS_COLOR = [1.0, 0.82, 0.3];
 const BUCKET = { 1: 1, 7: 60, 14: 120, 21: 180, 28: 240 };   // drawn bar size in 5 s steps: 5 s, 5, 10, 15, 20 minutes
 const PROF_X = L + 2.5, PROF_LEN = 14, NBINS = 24;
 
@@ -43,14 +45,15 @@ floor.rotation.x = -Math.PI / 2; floor.position.set(L / 2, -0.03, DZ / 2); world
 const gridGeo = new THREE.BufferGeometry(); const gridLines = new THREE.LineSegments(gridGeo, new THREE.LineBasicMaterial({ color: 0x2a3446, transparent: true, opacity: 0.8 })); world.add(gridLines);
 const seamGeo = new THREE.BufferGeometry(); const seam = new THREE.LineSegments(seamGeo, new THREE.LineDashedMaterial({ color: 0xffd84d, dashSize: 1.2, gapSize: 1.2, transparent: true, opacity: 0.7 })); world.add(seam);
 // price ribbons: flat top strip in the lane colour plus an edge line (no walls, no return tint)
-const topGeo = new THREE.BufferGeometry(), lineGeo = new THREE.BufferGeometry(), volGeo = new THREE.BufferGeometry(), profGeo = new THREE.BufferGeometry();
+const topGeo = new THREE.BufferGeometry(), lineGeo = new THREE.BufferGeometry(), volGeo = new THREE.BufferGeometry(), profGeo = new THREE.BufferGeometry(), newsGeo = new THREE.BufferGeometry();
 const topMesh = new THREE.Mesh(topGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.55, depthWrite: false }));
 const lineMesh = new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({ vertexColors: true }));
 const volMesh = new THREE.Mesh(volGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.85 }));
 const profMesh = new THREE.Mesh(profGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.8 }));
-content.add(topMesh, lineMesh, volMesh); world.add(profMesh);
-RB.geo = { topGeo, lineGeo, volGeo, profGeo }; RB.scene = scene;
-for (const o of [topMesh, lineMesh, volMesh, profMesh, gridLines, seam]) o.frustumCulled = false;
+const newsMesh = new THREE.Mesh(newsGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.95 }));
+content.add(topMesh, lineMesh, volMesh, newsMesh); world.add(profMesh);
+RB.geo = { topGeo, lineGeo, volGeo, profGeo, newsGeo }; RB.scene = scene;
+for (const o of [topMesh, lineMesh, volMesh, newsMesh, profMesh, gridLines, seam]) o.frustumCulled = false;
 const headGeo = new THREE.BoxGeometry(1.4, 1.4, 1); const headMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
 let heads = null;
 const overlay = document.getElementById("threeLabels");
@@ -63,7 +66,7 @@ function setData(meta, histArr, todayAccess, todayN, live, histDv, todayDv) {
   const caps = meta.shares.map((s, i) => s * meta.prev_close[i]); RB.caps0 = caps;
   const secNames = [...new Set(meta.sector)];
   const subNames = meta.subs || secNames, subOf = meta.sub || meta.sector.map(s => secNames.indexOf(s));
-  RB.hasDv = !!(meta.subs && (histDv || todayDv)); RB.G = subNames.length; RB.subOf = Int16Array.from(subOf);
+  RB.hasDv = !!(histDv || todayDv); RB.G = subNames.length; RB.subOf = Int16Array.from(subOf);
   RB.subs = subNames.map((name, g) => ({ name, g, members: [], cap: 0 }));
   for (let i = 0; i < N; i++) { const sb = RB.subs[subOf[i]]; sb.members.push(i); sb.sec = meta.sector[i]; if (isFinite(caps[i])) sb.cap += caps[i]; }
   RB.subs.forEach(sb => sb.members.sort((a, b) => caps[b] - caps[a]));
@@ -74,6 +77,7 @@ function setData(meta, histArr, todayAccess, todayN, live, histDv, todayDv) {
   RB.histTau = new Float64Array(RB.H); let off = 0, q = 0;
   if (h) for (const s of h.sessions) { for (let m = 0; m < s.n; m++) RB.histTau[q++] = off + (m + 1) * 12; off += s.n * 12; }
   RB.histSteps = off; RB.histSessions = h ? h.sessions : [];
+  RB.sess = RB.histSessions.map((x, q) => ({ open: x.open_ms, steps: x.n * 12, off: 0 })); { let o2 = 0; RB.sess.forEach(x => { x.off = o2; o2 += x.steps; }); RB.sess.push({ open: meta.open_ms, steps: STEPS_DAY, off: RB.histSteps }); }
   RB.todayAccess = todayAccess; RB.todayN = todayN;
   const cap = RB.H + 4700, G = RB.G, J = RB.sectors.length;
   RB.subIdx = [...Array(G)].map(() => new Float64Array(cap)); RB.subCap = [...Array(G)].map(() => new Float64Array(cap)); RB.subTov = [...Array(G)].map(() => new Float32Array(cap));
@@ -81,10 +85,12 @@ function setData(meta, histArr, todayAccess, todayN, live, histDv, todayDv) {
   RB.lastP = new Float64Array(N).fill(NaN); RB.nIdx = 0;
   RB.sNum = new Float64Array(G); RB.sDen = new Float64Array(G); RB.sCap = new Float64Array(G);
   for (let p = 0; p < RB.H + todayN; p++) pushIndex(p);
-  RB.yInit = false; RB.ready = true; RB.level = "top"; RB.sector = -1; RB.sub = -1; layoutLanes(false); updateCrumb(); resetIso();
+  setNews(meta.news ? meta.news.items : []); RB.yInit = false; RB.ready = true; RB.level = "top"; RB.sector = -1; RB.sub = -1; layoutLanes(false); updateCrumb(); resetIso();
 }
 function rowAt(p) { return p < RB.H ? RB.hist.subarray(p * RB.N, (p + 1) * RB.N) : RB.todayAccess(p - RB.H); }
-function dvAt(p) { const G = RB.G; if (p < RB.H) return RB.histDv ? RB.histDv.subarray(p * G, (p + 1) * G) : null; return RB.todayDv ? RB.todayDv(p - RB.H) : null; }
+function pxAt(p, i) { if (p < RB.H) return RB.hist[p * RB.N + i]; const k = p - RB.H; return RB.pFlat ? RB.pFlat[k * RB.N + i] : RB.todayAccess(k)[i]; }
+function dvOfStock(p, i) { if (p < RB.H) return RB.histDv ? RB.histDv[p * RB.N + i] : 0; const k = p - RB.H; if (RB.dvFlat) return RB.dvFlat[k * RB.N + i]; const r = RB.todayDvRows && RB.todayDvRows[Math.min(k, RB.todayDvRows.length - 1)]; return r ? r[i] : 0; }
+function dvAt(p) { const N = RB.N; if (p < RB.H) return RB.histDv ? RB.histDv.subarray(p * N, (p + 1) * N) : null; return RB.todayDv ? RB.todayDv(p - RB.H) : null; }
 function pushIndex(p) {   // chain-linked cap-weighted indices (weights = shares x previous price), group caps and turnover
   if (p >= RB.subIdx[0].length) return;
   const row = rowAt(p), N = RB.N, G = RB.G, sh = RB.shares, lp = RB.lastP, sN = RB.sNum, sD = RB.sDen, sC = RB.sCap, so = RB.subOf;
@@ -92,14 +98,23 @@ function pushIndex(p) {   // chain-linked cap-weighted indices (weights = shares
   for (let i = 0; i < N; i++) { const a = lp[i], b = row[i], s = sh[i]; if (!isFinite(s)) continue;
     if (isFinite(a) && isFinite(b) && a > 0) { const w = s * a; sN[so[i]] += w * (b / a - 1); sD[so[i]] += w; }
     const c = isFinite(b) ? b : a; if (isFinite(c)) sC[so[i]] += s * c; }
-  const dv = dvAt(p);
+  const dv = dvAt(p), dS = RB.dvSub || (RB.dvSub = new Float64Array(G)); dS.fill(0); if (dv) for (let i = 0; i < N; i++) { const x = dv[i]; if (x > 0) dS[so[i]] += x; }
   for (let g = 0; g < G; g++) { const A = RB.subIdx[g]; A[p] = p === 0 ? 100 : A[p - 1] * (1 + (sD[g] > 0 ? sN[g] / sD[g] : 0)); RB.subCap[g][p] = sC[g];
-    RB.subTov[g][p] = dv && sC[g] > 0 ? (dv[g] || 0) / sC[g] : 0; }
-  RB.sectors.forEach((sec, j) => { let n = 0, d = 0, c = 0, v = 0; for (const g of sec.subs) { n += sN[g]; d += sD[g]; c += sC[g]; if (dv) v += dv[g] || 0; }
+    RB.subTov[g][p] = dv && sC[g] > 0 ? dS[g] / sC[g] : 0; }
+  RB.sectors.forEach((sec, j) => { let n = 0, d = 0, c = 0, v = 0; for (const g of sec.subs) { n += sN[g]; d += sD[g]; c += sC[g]; if (dv) v += dS[g]; }
     const A = RB.secIdx[j]; A[p] = p === 0 ? 100 : A[p - 1] * (1 + (d > 0 ? n / d : 0)); RB.secCap[j][p] = c; RB.secTov[j][p] = c > 0 ? v / c : 0; });
   for (let i = 0; i < N; i++) if (isFinite(row[i])) lp[i] = row[i];
   RB.nIdx = p + 1;
 }
+// ---------- Benzinga news: story -> trading-time axis ----------
+// A story inside a session sits at its second; a story outside a session (pre-market, after close, weekend) counts in the opening bar of the next session.
+function storyTau(ts) { const S = RB.sess; for (let s = 0; s < S.length; s++) { const a = S[s]; if (!(a.open > 0)) continue; if (ts < a.open) return a.off + 0.5; if (ts < a.open + a.steps * 5000) return a.off + (ts - a.open) / 5000; } return NaN; }
+function setNews(items) { RB.news = items; RB.newsTau = Float64Array.from(items, it => storyTau(it[0])); RB.newsBy = Array.from({ length: RB.N }, () => []);
+  items.forEach((it, j) => { if (isFinite(RB.newsTau[j])) for (const i of it[3]) RB.newsBy[i].push(j); }); RB.newsBy.forEach(l => l.sort((a, b) => RB.newsTau[a] - RB.newsTau[b]));
+  RB.newsLatest = items.length ? Math.max(...items.map(it => it[0])) : 0; if (RB.owners) refreshNews(); }
+function membersOf(o) { return o.kind === "sector" ? RB.sectors[o.ref].members : o.kind === "sub" ? RB.subs[o.ref].members : [o.ref]; }
+function ownerNews(o) { if (!RB.newsBy) return []; if (o.kind === "stock") return RB.newsBy[o.ref]; const set = new Set(); for (const i of membersOf(o)) for (const j of RB.newsBy[i]) set.add(j); return [...set].sort((a, b) => RB.newsTau[a] - RB.newsTau[b]); }
+function refreshNews() { RB.owners.forEach(o => o.news = ownerNews(o)); if (RB.ready && RB.active) rebuild(true); else RB.dirty = true; }
 function tauOf(p) { return p < RB.H ? RB.histTau[p] : RB.histSteps + (p - RB.H + 1); }
 function lastIdx(tau, hiP) { let lo = 0, hi = hiP; if (tauOf(0) > tau) return -1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (tauOf(m) <= tau) lo = m; else hi = m - 1; } return lo; }
 function seriesOf(o) { return o.kind === "sector" ? RB.secIdx[o.ref] : o.kind === "sub" ? RB.subIdx[o.ref] : null; }
@@ -127,11 +142,12 @@ function layoutLanes(animateFrom) {
   if (animateFrom) { for (const it of items) { it.tz0 = it.z0; it.tz1 = it.z1; it.z0 = animateFrom.z0; it.z1 = animateFrom.z1; } RB.anim = { t0: performance.now(), dur: 750, items }; }
   RB.lanes = items;
   // turnover owners: each sector or sub-industry ribbon owns its track; in stock mode each sub-industry group does
-  RB.owners = stockMode ? groups.map(g => { const ls = items.filter(it => it.grp === g); return { kind: "sub", ref: g, name: RB.subs[g].name, lanes: ls, color: ls[0].color }; })
-    : items.map(it => ({ kind: it.kind, ref: it.ref, name: it.name, lanes: [it], color: it.color }));
+  RB.owners = items.map(it => ({ kind: it.kind, ref: it.ref, name: it.name, lanes: [it], color: it.color }));
+  RB.grps = stockMode ? groups.map(g => { const ls = items.filter(it => it.grp === g); return { name: RB.subs[g].name, lanes: ls, color: ls[0].color }; }) : [];
+  RB.owners.forEach(o => o.news = ownerNews(o));
   overlay.innerHTML = "";
-  RB.labels = items.map(it => { const d = lab(it.kind); d.style.borderLeftColor = "#" + it.color.getHexString(); return d; });
-  RB.grpLabels = stockMode ? RB.owners.map(o => { const d = lab("grp"); d.style.borderLeftColor = "#" + o.color.getHexString(); d.textContent = o.name; return d; }) : [];
+  RB.labels = items.map((it, n) => { const d = lab(it.kind); d.style.borderLeftColor = "#" + it.color.getHexString(); d.onmouseenter = () => setHover(n); d.onmouseleave = () => setHover(-1); d.onclick = () => activate(n); return d; });
+  RB.grpLabels = stockMode ? RB.grps.map(o => { const d = lab("grp"); d.style.borderLeftColor = "#" + o.color.getHexString(); d.textContent = o.name; return d; }) : [];
   if (heads) { content.remove(heads); heads.dispose(); }
   heads = new THREE.InstancedMesh(headGeo, headMat, Math.max(1, items.length)); heads.instanceMatrix.setUsage(THREE.DynamicDrawUsage); heads.frustumCulled = false; content.add(heads);
   rebuild(true);
@@ -164,26 +180,31 @@ function laneValues(it, out) {   // value / value at the window start (1 = index
 }
 // turnover: bars of at least one minute along the time axis, and the volume profile by indexed price level
 function computeTurnover() {
-  const p0 = selIdx[0], p1 = selIdx[selN - 1];
   let lo = Infinity, hi = -Infinity; for (const v of vals) for (let n = 0; n < selN; n++) { const x = v[n]; if (isFinite(x)) { if (x < lo) lo = x; if (x > hi) hi = x; } }
   if (!isFinite(lo)) { lo = 0.99; hi = 1.01; } if (hi - lo < 0.002) { const m = (hi + lo) / 2; lo = m - 0.001; hi = m + 0.001; }
   RB.vLo = lo; RB.vHi = hi;
-  let maxRate = 0, maxBin = 0;
+  const p0 = selIdx[0], tau0 = tauOf(p0), ntau = RB.newsTau; let maxBin = 0, maxCnt = 0;
   for (const o of RB.owners) {
-    const T = tovOf(o), S = seriesOf(o), base = S[p0] || S[p0 + 1];
-    o.bars = []; o.bins = new Float32Array(NBINS); o.total = 0;
-    let acc = 0, span = 0, x0 = selX[0];
+    const stock = o.kind === "stock", i = o.ref, sh = stock ? RB.shares[i] : 0, S = stock ? null : seriesOf(o), T = stock ? null : tovOf(o);
+    let base = NaN; if (stock) { for (let n = 0; n < selN; n++) { const v = pxAt(selIdx[n], i); if (isFinite(v) && v > 0) { base = v; break; } } } else base = S[p0] || S[p0 + 1];
+    o.bars = []; o.bins = new Float32Array(NBINS); o.total = 0; o.cnt = 0;
+    const list = o.news || []; let ptr = 0; while (ptr < list.length && ntau[list[ptr]] <= tau0) ptr++;
+    let acc = 0, span = 0, x0 = selX[0], lastPx = base;
     for (let n = 1; n < selN; n++) {
-      for (let p = selIdx[n - 1] + 1; p <= selIdx[n]; p++) { const t = T[p]; acc += t; o.total += t;
-        const b = Math.floor((S[p] / base - lo) / (hi - lo) * NBINS); o.bins[Math.max(0, Math.min(NBINS - 1, b))] += t; }
+      for (let p = selIdx[n - 1] + 1; p <= selIdx[n]; p++) { let t, lvl;
+        if (stock) { const pr = pxAt(p, i); if (isFinite(pr) && pr > 0) lastPx = pr; t = lastPx > 0 && sh > 0 ? dvOfStock(p, i) / (sh * lastPx) : 0; lvl = lastPx / base; }
+        else { t = T[p]; lvl = S[p] / base; }
+        acc += t; o.total += t; const bi = Math.floor((lvl - lo) / (hi - lo) * NBINS); o.bins[Math.max(0, Math.min(NBINS - 1, bi))] += t; }
       span += tauOf(selIdx[n]) - tauOf(selIdx[n - 1]);
-      if (span >= 12 || n === selN - 1) { const rate = span > 0 ? acc / span * 720 : 0; o.bars.push([x0, selX[n], rate]); if (rate > maxRate) maxRate = rate; acc = 0; span = 0; x0 = selX[n]; }
+      if (span >= 12 || n === selN - 1) { const tB = tauOf(selIdx[n]), s0 = ptr; while (ptr < list.length && ntau[list[ptr]] <= tB) ptr++;
+        const cnt = ptr - s0; o.cnt += cnt; if (cnt > maxCnt) maxCnt = cnt;
+        o.bars.push([x0, selX[n], span > 0 ? acc / span * 720 : 0, cnt, s0, ptr]); acc = 0; span = 0; x0 = selX[n]; }
     }
     for (const v of o.bins) if (v > maxBin) maxBin = v;
   }
   // bar height scale: 98th percentile of bar rates in view, so open and close auction minutes do not flatten the rest; taller bars are clipped
   const rates = RB.owners.flatMap(o => o.bars.map(b => b[2])).filter(r => r > 0).sort((a, b) => a - b);
-  RB.maxRate = rates.length ? rates[Math.min(rates.length - 1, Math.floor(rates.length * 0.98))] : 0; RB.peakRate = maxRate; RB.maxBin = maxBin;
+  RB.maxRate = rates.length ? rates[Math.min(rates.length - 1, Math.floor(rates.length * 0.98))] : 0; RB.maxBin = maxBin; RB.maxCnt = Math.max(4, maxCnt);
 }
 // ---------- geometry ----------
 function ensureAttr(geo, name, n, size) { let a = geo.getAttribute(name); if (!a || a.count < n) { a = new THREE.BufferAttribute(new Float32Array(Math.max(n, 1024) * size * 1.3 | 0), size); a.setUsage(THREE.DynamicDrawUsage); geo.setAttribute(name, a); } return a; }
@@ -203,8 +224,8 @@ function rebuild(recalcSel) {
   const P = pos.array, C = col.array, LP = lpos.array, LC = lcol.array, tmp = new THREE.Color(), W = new THREE.Color(1, 1, 1);
   let li = 0;
   for (let m = 0; m < M; m++) {
-    const it = RB.lanes[m], v = vals[m], dim = RB.sel !== null && RB.sel !== m ? 0.35 : 1;
-    const cr = it.color.r * dim, cg = it.color.g * dim, cb = it.color.b * dim; tmp.copy(it.color).lerp(W, 0.45).multiplyScalar(dim); const lr = tmp.r, lg = tmp.g, lb = tmp.b;
+    const it = RB.lanes[m], v = vals[m], dim = RB.sel !== null && RB.sel !== m ? 0.35 : 1, hot = RB.sel === m, bc = hot ? hotColor.copy(it.color).lerp(W, 0.3) : it.color;
+    const cr = bc.r * dim, cg = bc.g * dim, cb = bc.b * dim; tmp.copy(bc).lerp(W, hot ? 0.75 : 0.45).multiplyScalar(dim); const lr = tmp.r, lg = tmp.g, lb = tmp.b;
     for (let k = 0; k < n; k++) {
       const y = yOf(v[k]), x = selX[k], o = (m * n + k) * 6;
       P[o] = x; P[o + 1] = y; P[o + 2] = it.z0; P[o + 3] = x; P[o + 4] = y; P[o + 5] = it.z1;
@@ -221,7 +242,7 @@ function rebuild(recalcSel) {
   topGeo.setDrawRange(0, M * (n - 1) * 6); lineGeo.setDrawRange(0, li * 2);
   for (const a of [pos, col, lpos, lcol]) a.needsUpdate = true;
   buildVolume();
-  for (const g of [topGeo, lineGeo, volGeo, profGeo, gridGeo, seamGeo]) g.boundingSphere = BIG;
+  for (const g of [topGeo, lineGeo, volGeo, profGeo, newsGeo, gridGeo, seamGeo]) g.boundingSphere = BIG;
   const mtx = new THREE.Matrix4();
   for (let m = 0; m < M; m++) { const it = RB.lanes[m]; mtx.makeScale(1, 1, Math.max(0.6, it.z1 - it.z0)); mtx.setPosition(selX[n - 1] + 0.8, yOf(vals[m][n - 1]), (it.z0 + it.z1) / 2); heads.setMatrixAt(m, mtx); }
   heads.instanceMatrix.needsUpdate = true;
@@ -235,16 +256,22 @@ function quads(geo, rects) {   // rects: [x0, y0, x1, y1, z, r, g, b] vertical q
 }
 function ownerZ(o) { const a = o.lanes[0], b = o.lanes[o.lanes.length - 1]; return [(a.z0 + b.z1) / 2, a.z0, b.z1]; }
 function buildVolume() {
-  const bars = [], prof = [], show = RB.hasDv && RB.maxRate > 0;
-  volMesh.visible = profMesh.visible = show; if (!show) return;
+  const bars = [], prof = [], nb = [], show = RB.hasDv && RB.maxRate > 0, hasNews = !!(RB.news && RB.news.length), Wc = new THREE.Color(1, 1, 1);
+  RB.newsHit = []; RB.volHit = []; RB.profHit = []; RB.volRects = []; RB.profRects = []; RB.lit = { lane: RB.sel, vol: 0, news: 0, prof: 0 };
+  volMesh.visible = profMesh.visible = show; newsMesh.visible = hasNews; if (!show && !hasNews) return;
   const bh = (RB.vHi - RB.vLo) / NBINS * RB.yScale;
   RB.owners.forEach((o, oi) => {
-    const [zc] = ownerZ(o), dim = RB.sel !== null && !o.lanes.includes(RB.lanes[RB.sel]) ? 0.35 : 1, c = o.color.clone().multiplyScalar(0.8 * dim);
-    for (const [x0, x1, rate] of o.bars) { const hh = Math.min(1, rate / RB.maxRate) * VH; if (hh > 0.01) bars.push([x0 + (x1 - x0) * 0.08, 0, x1 - (x1 - x0) * 0.08, hh, zc, c.r, c.g, c.b]); }
-    for (let b = 0; b < NBINS; b++) { const v = o.bins[b]; if (!(v > 0)) continue; const y = Y0 + (RB.vLo + (b + 0.5) / NBINS * (RB.vHi - RB.vLo) - RB.yLo) * RB.yScale;
-      prof.push([PROF_X, y - bh * 0.42, PROF_X + v / RB.maxBin * PROF_LEN, y + bh * 0.42, zc, c.r, c.g, c.b]); }
+    const [zc, za, zb] = ownerZ(o), w = zb - za, hot = RB.sel === oi, dim = RB.sel !== null && !hot ? 0.35 : 1, c = o.color.clone().multiplyScalar(0.8 * dim);
+    if (hot) c.lerp(Wc, 0.4);
+    const nc = hot ? [1, 0.95, 0.7] : [NEWS_COLOR[0] * dim, NEWS_COLOR[1] * dim, NEWS_COLOR[2] * dim];
+    const cnt = k => { if (hot) RB.lit[k]++; };
+    if (show) { for (const [x0, x1, rate] of o.bars) { const hh = Math.min(1, rate / RB.maxRate) * VH; if (hh > 0.01) { const r = [x0 + (x1 - x0) * 0.08, 0, x1 - (x1 - x0) * 0.08, hh, zc - 0.2 * w, c.r, c.g, c.b]; bars.push(r); RB.volHit.push(oi); RB.volRects.push(r); cnt("vol"); } }
+      for (let b = 0; b < NBINS; b++) { const v = o.bins[b]; if (!(v > 0)) continue; const y = Y0 + (RB.vLo + (b + 0.5) / NBINS * (RB.vHi - RB.vLo) - RB.yLo) * RB.yScale;
+        const r = [PROF_X, y - bh * 0.42, PROF_X + v / RB.maxBin * PROF_LEN, y + bh * 0.42, zc, c.r, c.g, c.b]; prof.push(r); RB.profHit.push(oi); RB.profRects.push(r); cnt("prof"); } }
+    for (const bar of o.bars) { if (bar[3] > 0) { const hh = Math.max(0.9, Math.min(1, bar[3] / RB.maxCnt) * VH), [x0, x1] = bar;
+      nb.push([x0 + (x1 - x0) * 0.1, 0, x1 - (x1 - x0) * 0.1, hh, zc + 0.2 * w, nc[0], nc[1], nc[2]]); RB.newsHit.push([o, bar, oi]); cnt("news"); } }
   });
-  quads(volGeo, bars); quads(profGeo, prof);
+  quads(volGeo, bars); quads(profGeo, prof); quads(newsGeo, nb);
 }
 function niceStep(range, n) { const raw = range / n, e = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / e; return (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * e; }
 function buildGrid() {
@@ -287,9 +314,10 @@ function placeLabels() {
   order.forEach((m, r) => { const it = RB.lanes[m], d = RB.labels[m];
     const ret = it.ret, h = it.name + " <span class=" + (ret >= 0 ? "pos" : "neg") + ">" + (isFinite(ret) ? (100 * (1 + ret)).toFixed(1) : "--") + "</span>";
     if (d._h !== h) { d.innerHTML = h; d._h = h; }
+    d.classList.toggle("hot", RB.sel === m); d.classList.toggle("dimmed", RB.sel !== null && RB.sel !== m);
     if (r >= big && RB.sel !== m) { d.style.display = "none"; d.dataset.ax = ""; return; }
     place(d, headAnchor(m), rects, (it.kind === "stock" ? r < 5 : true) || RB.sel === m); });
-  RB.grpLabels.forEach((d, oi) => { const o = RB.owners[oi], [zc] = ownerZ(o); place(d, [-1.5, 0, zc], rects, true); });
+  RB.grpLabels.forEach((d, oi) => { const o = RB.grps[oi], [zc] = ownerZ(o); place(d, [-1.5, 0, zc], rects, true); });
   if (!RB.axisDivs) RB.axisDivs = [];
   const marks = RB.dayMarks || [], ticks = RB.yTicks || [], need = marks.length + ticks.length + 3;
   while (RB.axisDivs.length < need) { const d = document.createElement("div"); d.className = "lab axis"; document.getElementById("threeAxis").appendChild(d); RB.axisDivs.push(d); }
@@ -298,7 +326,7 @@ function placeLabels() {
     d.textContent = txt; d.style.display = "block"; d.style.transform = "translate(" + (s[0] + dx).toFixed(1) + "px," + (s[1] + dy).toFixed(1) + "px)"; d.dataset.ax = s[0].toFixed(1); d.dataset.ay = s[1].toFixed(1); d.dataset.ox = dx; d.dataset.oy = dy; };
   marks.forEach((dm, j) => { if (j % step) { RB.axisDivs[a++].style.display = "none"; return; } put(RB.days === 1 ? dm.day : dm.day.slice(5), [dm.x, 0, -2], -6, -18); });
   ticks.forEach(t => put(t.v.toFixed(t.st < 1 ? 1 : 0), [-1, t.y, 0], -44, -7));
-  put("turnover: bar top = " + (RB.maxRate * 100).toFixed(RB.maxRate * 100 < 1 ? 2 : 1) + "% of cap/hr", [-1, 0, DZ + 3], -60, 6, "vol");
+  put("tracks under each lane: turnover bar top = " + (RB.maxRate * 100).toFixed(RB.maxRate * 100 < 1 ? 2 : 1) + "% of cap/hr | gold = Benzinga stories, top = " + RB.maxCnt, [-1, 0, DZ + 3], -60, 6, "vol");
   put(RB.focusOn ? "last hour at 5 s" : "", [L * (1 - FOCUS_SHARE), Y0 + HY + 1, 0], -30, -16);
   put(RB.hasDv && RB.maxRate > 0 ? "turnover by index level" : "", [PROF_X, Y0 + HY + 1, 0], 0, -16, "vol");
   for (; a < RB.axisDivs.length; a++) RB.axisDivs[a].style.display = "none";
@@ -328,7 +356,7 @@ function onTick(k) {
   const nowP = Math.min(RB.nIdx - 1, RB.H + k);
   RB.tick = RB.lanes.map(it => { if (it.kind === "stock") return fr && fr.tick ? fr.tick[it.i] / 3 : 0;
     const A = seriesOf(it); return nowP > 0 ? (A[nowP] / A[nowP - 1] - 1) / 0.0004 : 0; });
-  RB.lastTickWall = performance.now();
+  RB.lastTickWall = performance.now(); if (RB.live && RB.k % 6 === 0) updateCrumb();
   if (RB.active) rebuild(true); else RB.dirty = true;
 }
 // ---------- interaction ----------
@@ -338,14 +366,38 @@ function pick(ev) {
   ray.setFromCamera(mouse, camera); const hits = ray.intersectObject(topMesh, false);
   if (!hits.length || RB.idxN < 2) return -1; return Math.floor(hits[0].faceIndex / (2 * (RB.idxN - 1)));
 }
+const ET = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+const dec = t => { const d = document.createElement("textarea"); d.innerHTML = t; return d.value; };
+const esc = t => dec(String(t)).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+function showNews(tip, [o, bar, oi], ev) {
+  const ids = o.news.slice(bar[4], bar[5]), shown = ids.slice(0, 10);
+  tip.innerHTML = "<h4>" + esc(o.name) + " <span style='color:#7f8aa0;font-weight:400'>" + ids.length + " Benzinga " + (ids.length === 1 ? "story" : "stories") + "</span></h4><table>" +
+    shown.map(j => "<tr><td style='white-space:nowrap;color:#ffd84d'>" + ET.format(RB.news[j][0]) + "</td><td style='white-space:normal;max-width:340px'>" + esc(RB.news[j][2].length > 120 ? RB.news[j][2].slice(0, 117) + "..." : RB.news[j][2]) + "</td></tr>").join("") + "</table>" +
+    (ids.length > shown.length ? "<div style='color:#7f8aa0'>+" + (ids.length - shown.length) + " more</div>" : "") + "<div style='color:#7f8aa0;margin-top:4px'>times in ET; stories outside market hours count in the next open</div>";
+  tip.style.display = "block"; renderer.domElement.style.cursor = "default"; tip.style.left = Math.min(window.innerWidth - tip.offsetWidth - 8, ev.clientX + 14) + "px"; tip.style.top = Math.min(window.innerHeight - tip.offsetHeight - 8, ev.clientY + 14) + "px";
+}
 function activate(m) { const it = RB.lanes[m]; if (!it) return; if (it.kind === "sector") drill(it.ref); else if (it.kind === "sub") drillSub(it.ref); else if (window.mv) mv.openDrill(it.i); }
 let downAt = null;
 renderer.domElement.addEventListener("pointerdown", ev => { downAt = [ev.clientX, ev.clientY]; });
 renderer.domElement.addEventListener("pointerup", ev => { if (!downAt || Math.hypot(ev.clientX - downAt[0], ev.clientY - downAt[1]) > 4) return; const m = pick(ev); if (m >= 0) activate(m); });
 const fmtCap = c => c >= 1e12 ? "$" + (c / 1e12).toFixed(2) + "T" : "$" + (c / 1e9).toFixed(1) + "B";
+function setHover(m) { if (m !== RB.hover) { RB.hover = m; RB.sel = m >= 0 ? m : null; rebuild(false); } }
+// hover picking: the ribbon, its turnover bars, its news bars and its volume profile all resolve to the same lane index
+function pickAny(ev) {
+  const r = renderer.domElement.getBoundingClientRect(); mouse.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+  ray.setFromCamera(mouse, camera); const objs = [];
+  if (RB.idxN >= 2) objs.push(topMesh); if (volMesh.visible) objs.push(volMesh, profMesh); if (newsMesh.visible) objs.push(newsMesh);
+  const h = ray.intersectObjects(objs, false)[0]; if (!h) return { lane: -1, news: null, kind: null };
+  if (h.object === topMesh) return { lane: Math.floor(h.faceIndex / (2 * (RB.idxN - 1))), news: null, kind: "ribbon" };
+  const f = Math.floor(h.faceIndex / 2);
+  if (h.object === volMesh) return { lane: RB.volHit[f], news: null, kind: "vol" };
+  if (h.object === profMesh) return { lane: RB.profHit[f], news: null, kind: "prof" };
+  const nb = RB.newsHit[f]; return nb ? { lane: nb[2], news: nb, kind: "news" } : { lane: -1, news: null, kind: null };
+}
 renderer.domElement.addEventListener("pointermove", ev => {
-  const m = pick(ev), tip = document.getElementById("tip");
-  if (m !== RB.hover) { RB.hover = m; RB.sel = m >= 0 ? m : null; rebuild(false); }
+  const hit = pickAny(ev), m = hit.lane, tip = document.getElementById("tip");
+  setHover(m);
+  const nbar = hit.news; if (nbar) { showNews(tip, nbar, ev); return; }
   if (m < 0) { tip.style.display = "none"; renderer.domElement.style.cursor = "grab"; return; }
   renderer.domElement.style.cursor = "pointer"; const it = RB.lanes[m], o = RB.owners.find(q => q.lanes.includes(it));
   const capNow = it.kind === "stock" ? RB.shares[it.i] * rowAt(RB.nowP)[it.i] : it.kind === "sector" ? RB.secCap[it.ref][RB.nowP] : RB.subCap[it.ref][RB.nowP];
@@ -355,7 +407,8 @@ renderer.domElement.addEventListener("pointermove", ev => {
     (it.kind === "stock" ? "<tr><td>Price</td><td>" + rowAt(RB.nowP)[it.i].toFixed(2) + "</td></tr><tr><td>Sub-industry</td><td>" + RB.subs[it.grp].name + "</td></tr>"
       : "<tr><td>Stocks</td><td>" + (it.kind === "sector" ? RB.sectors[it.ref].members.length : RB.subs[it.ref].members.length) + "</td></tr>") +
     "<tr><td>Mkt cap</td><td>" + fmtCap(capNow) + "</td></tr>" +
-    (o && RB.hasDv ? "<tr><td>" + (o.lanes.length > 1 ? o.name + " turnover" : "Turnover") + " (" + wl + ")</td><td>" + (o.total * 100).toFixed(2) + "% of cap</td></tr>" : "") +
+    (o && RB.hasDv ? "<tr><td>Turnover (" + wl + ")</td><td>" + (o.total * 100).toFixed(2) + "% of cap</td></tr>" : "") +
+    (o && RB.news && RB.news.length ? "<tr><td>Benzinga stories (" + wl + ")</td><td>" + o.cnt + "</td></tr>" : "") +
     "</table><div style='color:#7f8aa0;margin-top:4px'>" + (it.kind === "stock" ? "click for drilldown" : "click to drill in") + "</div>";
   tip.style.display = "block"; tip.style.left = Math.min(window.innerWidth - tip.offsetWidth - 8, ev.clientX + 14) + "px"; tip.style.top = Math.min(window.innerHeight - tip.offsetHeight - 8, ev.clientY + 14) + "px";
 });
@@ -366,6 +419,13 @@ function drillSub(g) { const from = RB.lanes.find(l => l.kind === "sub" && l.ref
 function up() { if (RB.level === "top") return; RB.sel = null; RB.yInit = false;
   if (RB.level === "sub") { RB.level = "sector"; RB.sub = -1; } else { RB.level = "top"; RB.sector = -1; }
   layoutLanes(null); updateCrumb(); resetIso(); }
+function newsInfo() {
+  if (!RB.news || !RB.news.length) return "No Benzinga headlines loaded.";
+  const mx = RB.meta.news && RB.meta.news.max_tickers || RB.meta.news_max_tickers || 5;
+  let t = "Gold bars: Benzinga stories tagged with the ticker (stories with more than " + mx + " tickers excluded; a group counts a story once). Hover a gold bar for the headlines.";
+  if (RB.live && RB.newsLatest) { const ago = Math.max(0, Math.round((Date.now() - RB.newsLatest) / 1000)); t += " Latest story " + ET.format(RB.newsLatest) + " ET (" + (ago < 90 ? ago + " s" : Math.round(ago / 60) + " min") + " ago); prices on the delayed feed lag the news."; }
+  return t;
+}
 function updateCrumb() {
   const c = document.getElementById("crumb"), sec = RB.sectors[RB.sector], top = "<a href='#' id=crumbTop>S&amp;P 500</a>";
   if (RB.level === "top") c.innerHTML = "<b>S&amp;P 500</b> <span class=mut>&rsaquo; 11 GICS sectors, width = sector market cap. Click a sector for its sub-industries.</span>";
@@ -378,7 +438,7 @@ function updateCrumb() {
   const info = document.getElementById("rbInfo"), h = RB.meta && RB.meta.hist;
   info.textContent = (h ? h.sessions.length + " prior sessions at 1-min closes (" + h.sessions[0].day + " to " + h.sessions[h.sessions.length - 1].day + ") + today at 5 s, all from Massive 1 s bars. " : "No back-filled history: today only. ") +
     (RB.days === 1 ? "1d: the viewed session at every 5 s close, indexed to 100 at the prior close. " : "Drawn: last hour at 5 s, older in " + BUCKET[RB.days] / 12 + "-min closes, indexed to 100 at the window start (" + RB.days + " sessions). ") +
-    (RB.hasDv ? "Bars under each ribbon: dollar volume / group market cap, % per hour (1-min or longer bars). Right end: the same turnover summed by index level over the window." : "No volume in this data source.");
+    (RB.hasDv ? "Blue-tinted bars under each ribbon: dollar volume / market cap, % per hour (1-min or longer bars). Right end: the same turnover summed by index level over the window. " : "No volume in this data source. ") + newsInfo();
 }
 // ---------- controls ----------
 document.querySelectorAll("#winBtns button").forEach(b => b.onclick = () => { RB.days = +b.dataset.d; document.querySelectorAll("#winBtns button").forEach(x => x.classList.toggle("on", x === b)); RB.yInit = false; updateCrumb(); rebuild(true); });
@@ -389,16 +449,33 @@ document.getElementById("rbStocks").onclick = toggleStocks;
 window.addEventListener("keydown", ev => { if (!RB.active || ev.target.tagName === "INPUT") return; if (ev.key === "Backspace" || ev.key === "Escape") up(); if (ev.key === "i" || ev.key === "I") resetIso(); if (ev.key === "s" || ev.key === "S") toggleStocks(); });
 // ---------- hooks from the main script ----------
 RB.drill = drill; RB.drillSub = drillSub; RB.up = up; RB.toggleStocks = toggleStocks; RB.rebuild = rebuild; RB.renderer = renderer; RB.camera = camera; RB.controls = controls; RB.resetIso = resetIso; RB.content = content; RB.THREE = THREE;
+RB.probe = (kind, m) => {   // page coordinates where hovering resolves to element kind of lane m, verified by the same raycast the pointer uses
+  const r = wrap.getBoundingClientRect(), cands = [];
+  const toPage = (x, y, z, inWorld) => { const sc = project(x + (inWorld ? 0 : content.position.x), y, z); return sc ? [sc[0] + r.left, sc[1] + r.top] : null; };
+  if (kind === "ribbon") { const it = RB.lanes[m]; for (let q = 0.3; q <= 0.95; q += 0.05) { const k = Math.floor(selN * q); cands.push(toPage(selX[k], yOf(vals[m][k]), (it.z0 + it.z1) / 2)); } }
+  else if (kind === "vol" || kind === "prof") { const hit = kind === "vol" ? RB.volHit : RB.profHit, rects = kind === "vol" ? RB.volRects : RB.profRects;
+    hit.forEach((oi, i) => { if (oi === m) { const q = rects[i]; cands.push(toPage((q[0] + q[2]) / 2, (q[1] + q[3]) / 2, q[4], kind === "prof")); } }); }
+  else if (kind === "news") RB.newsHit.forEach(([o, bar, oi]) => { if (oi === m) { const [zc, za, zb] = ownerZ(o); cands.push(toPage((bar[0] + bar[1]) / 2, 0.4, zc + 0.2 * (zb - za))); } });
+  else if (kind === "label") { const d = RB.labels[m]; if (d && d.style.display !== "none") { const b = d.getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; } return null; }
+  for (const c of cands) { if (!c) continue; const el = document.elementFromPoint(c[0], c[1]); if (el && el.closest(".lab")) continue; const h = pickAny({ clientX: c[0], clientY: c[1] }); if (h.lane === m && h.kind === kind) return c; }
+  return null; };
+RB.newsScreen = k => { const h = RB.newsHit[k]; if (!h) return null; const [o, bar] = h, [zc, za, zb] = ownerZ(o), sc = project((bar[0] + bar[1]) / 2 + content.position.x, 0.4, zc + 0.2 * (zb - za)), r = wrap.getBoundingClientRect(); return sc ? [sc[0] + r.left, sc[1] + r.top] : null; };
 RB.headAnchor = headAnchor; RB.laneScreen = m => { const s = project(...headAnchor(m)), r = wrap.getBoundingClientRect(); return s ? [s[0] + r.left, s[1] + r.top] : [NaN, NaN]; };
 RB.laneClick = m => { const it = RB.lanes[m]; const s = project(selX[Math.floor(selN * 0.6)] + content.position.x, yOf(vals[m][Math.floor(selN * 0.6)]), (it.z0 + it.z1) / 2); const r = wrap.getBoundingClientRect(); return s ? [s[0] + r.left, s[1] + r.top] : null; };   // page coordinates
 const b64f = s => s ? new Float32Array(Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer) : null;
+const b64u16 = s => s ? new Uint16Array(Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer) : null;
+function dvDecode(q, lnmax) { const out = new Float32Array(q.length), k = lnmax / 65535; for (let i = 0; i < q.length; i++) out[i] = q[i] ? Math.expm1(q[i] * k) : 0; return out; }
 window.mvHooks = window.mvHooks || {};
-mvHooks.replayLoaded = (meta, A) => { const T = meta.T, N = meta.N, G = meta.subs ? meta.subs.length : 0;
-  setData(meta, A.hist_price || new Float32Array(0), k => A.price.subarray(k * N, (k + 1) * N), T, false, A.hist_dvg || null, A.dvg ? k => A.dvg.subarray(k * G, (k + 1) * G) : null); };
-mvHooks.liveInit = (msg) => { const N = msg.meta.N, G = msg.meta.subs ? msg.meta.subs.length : 0; const hist = b64f(msg.hist_b64) || new Float32Array(0), today = b64f(msg.today_b64) || new Float32Array(0), tdv = b64f(msg.today_dvg_b64);
-  RB.todayRows = []; RB.todayDvRows = []; for (let k = 0; k < (msg.today_n || 0); k++) { RB.todayRows.push(today.subarray(k * N, (k + 1) * N)); RB.todayDvRows.push(tdv && G ? tdv.subarray(k * G, (k + 1) * G) : new Float32Array(G)); }
-  setData(msg.meta, hist, k => RB.todayRows[Math.min(k, RB.todayRows.length - 1)], RB.todayRows.length, true, b64f(msg.hist_dvg_b64), G ? k => RB.todayDvRows[Math.min(k, RB.todayDvRows.length - 1)] : null); onTick(RB.todayRows.length - 1); };
-mvHooks.liveFrame = (price, dvg) => { RB.todayRows.push(Float32Array.from(price, v => v === null ? NaN : v)); RB.todayDvRows.push(Float32Array.from(dvg || [], v => v === null ? 0 : v)); RB.todayN = RB.todayRows.length; onTick(RB.todayRows.length - 1); };
+mvHooks.replayLoaded = (meta, A) => { const T = meta.T, N = meta.N, ln = meta.dv_lnmax || 25;
+  RB.pFlat = A.price; RB.dvFlat = A.dv ? dvDecode(A.dv, ln) : null; RB.todayDvRows = null;
+  setData(meta, A.hist_price || new Float32Array(0), k => A.price.subarray(k * N, (k + 1) * N), T, false, A.hist_dv ? dvDecode(A.hist_dv, ln) : null, RB.dvFlat ? k => RB.dvFlat.subarray(k * N, (k + 1) * N) : null); };
+mvHooks.liveInit = (msg) => { const N = msg.meta.N, ln = msg.meta.dv_lnmax || 25; const hist = b64f(msg.hist_b64) || new Float32Array(0), today = b64f(msg.today_b64) || new Float32Array(0), tq = b64u16(msg.today_dv_b64), hq = b64u16(msg.hist_dv_b64);
+  const tdv = tq ? dvDecode(tq, ln) : null; RB.pFlat = null; RB.dvFlat = null;
+  RB.todayRows = []; RB.todayDvRows = []; for (let k = 0; k < (msg.today_n || 0); k++) { RB.todayRows.push(today.subarray(k * N, (k + 1) * N)); RB.todayDvRows.push(tdv ? tdv.subarray(k * N, (k + 1) * N) : new Float32Array(N)); }
+  msg.meta.news = { items: msg.news || [], max_tickers: msg.meta.news_max_tickers || 5 };
+  setData(msg.meta, hist, k => RB.todayRows[Math.min(k, RB.todayRows.length - 1)], RB.todayRows.length, true, hq ? dvDecode(hq, ln) : null, k => RB.todayDvRows[Math.min(k, RB.todayDvRows.length - 1)]); onTick(RB.todayRows.length - 1); };
+mvHooks.liveFrame = (price, dv) => { RB.todayRows.push(Float32Array.from(price, v => v === null ? NaN : v)); RB.todayDvRows.push(Float32Array.from(dv || [], v => v === null ? 0 : v)); RB.todayN = RB.todayRows.length; onTick(RB.todayRows.length - 1); };
+mvHooks.news = (msg) => { if (!RB.ready) return; RB.meta.news.items.push(...msg.items); setNews(RB.meta.news.items); updateCrumb(); };
 mvHooks.step = (k) => { if (!RB.live) onTick(k); };
 mvHooks.setActive = (on) => { RB.active = on; wrap.style.display = on ? "block" : "none"; document.getElementById("rbBar").style.display = on ? "flex" : "none"; if (on) { resize(); if (RB.dirty) { RB.dirty = false; rebuild(true); } } };
 if (mvHooks.pending) { const p = mvHooks.pending; mvHooks.pending = null; p(); }

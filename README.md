@@ -3,7 +3,8 @@
 A new way to watch intraday moves across the S&P 500 at 5-second frequency. The main view (Ribbons 3D) draws the 11
 GICS sectors as side-by-side ribbons in an isometric 3D chart, each ribbon as wide as the sector's market cap and indexed
 to 100 at the start of a 1d, 7d, 14d, 21d or 28d window, with the sector's turnover drawn underneath and a volume profile
-at the right end. Click a sector for its GICS sub-industries, and a sub-industry for its stocks.
+at the right end. Click a sector for its GICS sub-industries, and a sub-industry for its stocks. Every lane has two tracks
+underneath: turnover and the number of Benzinga stories.
 Two secondary views (Cluster and Risk) place every stock as a circle near the anchor of its GICS industry group and encode
 market cap, the last tick, volatility, vol of vol, implied vol, skew and the implied-to-realised vol ratio.
 
@@ -14,6 +15,10 @@ The same metric engine runs on a recorded session (Replay) or on a stream of 1-s
 ![ribbons 3D, Information Technology sub-industries](docs/ribbons_sector.png)
 
 ![ribbons 3D, Information Technology stocks grouped by sub-industry](docs/ribbons_grouped.png)
+
+![ribbons 3D, stock tracks (turnover blue, Benzinga stories gold)](docs/ribbons_stock_tracks.png)
+
+![hover linking on the Information Technology sector](docs/ribbons_hover_link.png)
 
 ![cluster view](docs/cluster.png)
 
@@ -40,15 +45,23 @@ The same metric engine runs on a recorded session (Replay) or on a stream of 1-s
 - **Height**: every ribbon (sector, sub-industry and stock) is indexed to 100 at the first point of the window; the axis on
   the back wall shows index levels. Ribbons are flat strips in the lane colour with no fills or walls underneath. The head
   box at each ribbon's leading edge flashes green or red on every 5 s tick, and its label follows it.
-- **Turnover track**: under each sector ribbon (or each sub-industry ribbon or stock group when drilled in), bars along the
-  time axis show dollar volume divided by the group's market cap at that moment, as % of cap per hour, so bars of different
-  lengths are comparable. Bars are at least 1 minute long. The bar scale is the 98th percentile of the bars in view
-  (stated on the floor at the front left); the opening and closing auction minutes exceed it and are clipped.
+- **Turnover track** (blue-tinted bars under each ribbon): dollar volume divided by market cap at that moment, as % of cap per
+  hour, so bars of different lengths and lanes are comparable. Sector lanes use the sector's total, sub-industry lanes the
+  sub-industry's, and stock lanes the stock's own volume and cap (stock views: sub-industry drill-down and grouped stocks).
+  Bars are at least 1 minute long. The bar scale is the 98th percentile of the bars in view (stated on the floor at the front
+  left); the opening and closing auction minutes exceed it and are clipped.
+- **News track** (gold bars, beside the turnover bars): the number of Benzinga stories in each bar's time span, for every
+  lane at every level (a group counts a story once however many of its members it names). Bar height is relative to the
+  largest count in view (minimum scale 4). Hover a gold bar to list its headlines with times in ET. Relevance rule: a story
+  counts for a ticker when Benzinga tags that ticker and tags at most 5 tickers in total, which drops roundups and
+  watchlists (11% of the stories that name an S&P 500 stock). Benzinga's data carries no primary-ticker flag. Stories
+  published outside market hours (pre-market, after the close, weekends, holidays) are counted in the next session's opening
+  bar, because the time axis has no overnight; hovering shows their real times.
 - **Volume profile**: at the right end of each group's ribbon, a horizontal histogram of the same turnover summed over the
   window by the group's index level (24 bins over the visible index range). Bar length is relative to the largest bin in view.
   The hover tooltip gives the window's total turnover as % of the group's cap.
-- **Dollar volume**: volume x VWAP of each Massive 1-second bar, summed per 5 s bucket and per sub-industry; sector turnover is
-  the sum over its sub-industries. Odd lots are included because Massive aggregates include them.
+- **Dollar volume**: volume x VWAP of each Massive 1-second bar, summed per stock per 5 s bucket (history: per minute, log-quantised
+  to 16 bits, 0.04% error); group turnover is the sum over its members. Odd lots are included because Massive aggregates include them.
 - **Windows**: 1d / 7d / 14d / 21d / 28d. 1d is the viewed session at every 5 s close, indexed to 100 at the prior close; it
   widens as the session runs rather than scrolling. The other windows are that many trading sessions of 5 s steps (4,680
   per full session) and scroll.
@@ -56,6 +69,9 @@ The same metric engine runs on a recorded session (Replay) or on a stream of 1-s
   the whole chart slides one step left so the motion is continuous. In Replay the tick rate follows the playback speed.
 - **Time axis**: Time: focus (default) gives the last hour 22% of the width so 5 s moves are visible next to four weeks
   of history; Time: linear spaces all trading time evenly. Overnight gaps are removed in both.
+- **Hover linking**: hovering a lane's ribbon, its turnover bars, its news bars, its volume profile or its label highlights all
+  of them together (brighter colours and a white outlined label) and dims every other lane. It works at every level: sector,
+  sub-industry, stock, and grouped stocks. Hovering a gold bar also lists its headlines. Clicking a label acts like clicking the ribbon.
 - **Labels** are re-projected from their 3D anchors (the head box for lanes, the left end for groups, the axes for axis text)
   on every rendered frame, so they stay attached through orbit, pan, zoom, damping and the drill animation. A label tries
   several offsets around its anchor to avoid others; labels behind the camera or off screen are hidden.
@@ -95,6 +111,18 @@ session, plus a link to its 3-statement earnings model in Google Sheets.
 
 Controls: Play/Pause (Space), speed 1x / 10x / 60x, time scrubber, arrow keys jump one minute, clock in ET, SPY and the
 cap-weighted constituent return as the index readout.
+
+## Benzinga news
+
+Source: Alex's Massive "Benzinga News" add-on, GET https://api.massive.com/benzinga/v2/news (his full-record archive is at
+D:/massive-benzinga on his PC, 2009-04 to 2026-12-07). scripts/s08_fetch_news.py caches headline fields only (id, published,
+title, tickers, channels) per UTC day in data/raw/benzinga (never committed; licensed). The endpoint is real time: new stories
+appeared 1 to 4 seconds after their published timestamp in a test, with a stray one at 60 s. There is no WebSocket for it on Massive.
+Live mode: live_server.py loads the cached stories at start, then polls the endpoint every 10 s and pushes new ones; the info
+line shows the latest story time. Prices on the massive-delayed feed run 15 minutes behind, and the news bars only show stories
+up to the price clock.
+
+    python scripts/s08_fetch_news.py 2026-10-01      # cache headlines from a date to today (a finished day is never refetched)
 
 ## Metrics (scripts/engine.py, scripts/s05_options.py)
 
@@ -141,8 +169,9 @@ No vendor data, replay files or keys are in this repository. You build replay fi
     python scripts/s05_options.py 2026-12-09
     # 28 prior sessions of 1 s bars for the Ribbons 3D history (about 17 minutes and 1.1 GB for 30 sessions x 504 tickers)
     python scripts/s06_fetch_history.py 2026-10-29 2026-12-10   # cache: data/raw/sec_hist/<day>/sec/<ticker>.json.gz
+    python scripts/s08_fetch_news.py 2026-10-01      # Benzinga headlines (needs the Benzinga News add-on on the Massive key)
     python scripts/s07_build_history.py 2026-10-29 2026-12-10   # 5 s close and dollar-volume grids: data/derived/hist5s/<day>.npz and <day>_dv.npz
-    python scripts/s04_build_replay.py 2026-12-09   # writes output/replay_<day>.mvz (adds 1-minute closes and per-sub-industry dollar volume for the 28 prior sessions, 5 s dollar volume for the day)
+    python scripts/s04_build_replay.py 2026-12-09   # writes output/replay_<day>.mvz (adds 1-minute closes and per-stock dollar volume for the 28 prior sessions, 5 s dollar volume for the day, and the Benzinga headlines; about 37 MB)
 
 docs/ holds a copy of app/index.html, app/ribbons.js and app/vendor/ (three.js r170, MIT) for GitHub Pages; copy them after edits.
 
@@ -176,7 +205,7 @@ file or connect it to a live server running on your own machine (ws://localhost:
 
 ## Known limitations
 
-- The Tiingo IEX source sends last prices only, so turnover in that mode covers only the Massive back-fill of the session.
+- The Tiingo IEX source sends last prices only, so turnover in that mode covers only the Massive back-fill of the session. News polling works in every live source.
 - Group market cap for turnover uses SEC cover shares times the live price, so buybacks and issuance since the filing are not reflected.
 
 - Massive 1-second bars are trade-based; thinly traded names print in well under half of the 5 s buckets, so their
