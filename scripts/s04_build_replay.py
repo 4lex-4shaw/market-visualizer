@@ -7,6 +7,7 @@ R = pathlib.Path(__file__).resolve().parents[1]; sys.path.insert(0, str(R / "scr
 from engine import Engine, STEPS_PER_DAY
 import pack, s03_baseline as B
 DAY = sys.argv[1] if len(sys.argv) > 1 else "2026-12-09"
+HIST_DAYS = 28
 
 def five_sec_grid(t_list, day):
     open_ms = int(pd.Timestamp(day + " 09:30", tz="America/New_York").value // 10**6)
@@ -92,7 +93,21 @@ def main():
             if t not in models or f["modified"] > models[t]["modified"]: models[t] = f
     alias = {"GOOG": "GOOGL", "FOX": "FOXA", "NWS": "NWSA"}
     model_links = [(models.get(t) or models.get(alias.get(t, "")) or models.get(t.replace(".", "-")) or {}).get("link") for t in u.ticker]
-    meta = dict(project="market-visualizer", model_links=model_links, kind="replay", day=DAY, open_ms=open_ms, step_ms=5000, T=T, N=N,
+    # trailing history for the 3D ribbon view: 1-minute closes of the HIST_DAYS sessions before DAY
+    hist_meta = None
+    try:
+        import s07_build_history as H
+        from s06_fetch_history import sessions
+        prior = [d for d in sessions("2026-01-01", DAY) if d < DAY]
+        prior = [d for d in prior if (H.OUT / f"{d}.npz").exists()][-HIST_DAYS:]
+        if prior:
+            hp, sess = H.load_hist(prior, u.ticker.tolist())
+            arrays["hist_price"] = hp.astype(np.float32)
+            sp, _ = H.load_hist(prior, ["SPY"]); arrays["hist_spy"] = sp[:, 0].astype(np.float32)
+            hist_meta = dict(sessions=sess, step_s=60, source="Massive REST 1-second aggregates, 1-minute closes (last trade in each minute)")
+    except Exception as ex:
+        print("no history:", ex)
+    meta = dict(project="market-visualizer", hist=hist_meta, model_links=model_links, kind="replay", day=DAY, open_ms=open_ms, step_ms=5000, T=T, N=N,
                 tickers=u.ticker.tolist(), names=u.name.tolist(), sector=u.sector.tolist(), group=g.tolist(), groups=groups, group_codes=[int(u[u.industry_group == x].ig_code.iloc[0]) for x in groups],
                 shares=[float(x) for x in sh], prev_close=[float(x) for x in b["prev_close"]], rv20=[float(x) for x in b["rv20"]],
                 coverage5s=[round(float(x), 3) for x in cov], spy_prev=spy_prev_c, missing=missing, options=opt_meta,

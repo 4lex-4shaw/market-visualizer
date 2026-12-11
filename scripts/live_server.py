@@ -17,7 +17,7 @@ Options: no real-time options source is wired, so the latest OPRA-derived snapsh
 sent with its age in seconds.
 Usage: python scripts/live_server.py --source massive-delayed [--tickers AAPL,MSFT] [--port 8765]
 Key: MASSIVE_API_KEY from MASSIVE_ENV or /home/box/secrets/massive.env (never printed or sent)."""
-import argparse, asyncio, collections, datetime as dt, glob, gzip, json, os, pathlib, sys, time
+import argparse, asyncio, base64, collections, datetime as dt, glob, gzip, json, os, pathlib, sys, time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np, pandas as pd, websockets
 R = pathlib.Path(__file__).resolve().parents[1]; sys.path.insert(0, str(R / "scripts"))
@@ -148,6 +148,18 @@ async def run(args):
     if len(sp):
         sp["d"] = pd.to_datetime(sp.t, unit="ms"); base["spy_prev"] = float(sp[sp.d < pd.Timestamp(day)].c.iloc[-1])
     hub = Hub(u, day, base, delayed=(args.source == "massive-delayed"))
+    hub.hist_b64 = None
+    try:
+        import s07_build_history as H
+        from s06_fetch_history import sessions
+        prior = [d for d in sessions("2026-01-01", day) if d < day and (H.OUT / f"{d}.npz").exists()][-28:]
+        if prior:
+            hp, sess = H.load_hist(prior, hub.tick); sp, _ = H.load_hist(prior, ["SPY"])
+            hub.hist_b64 = base64.b64encode(hp.astype(np.float32).tobytes()).decode()
+            hub.meta["hist"] = dict(sessions=sess, step_s=60, source="Massive REST 1-second aggregates, 1-minute closes")
+            print("history sessions", prior[0], "..", prior[-1], flush=True)
+    except Exception as ex:
+        print("no history:", repr(ex)[:200], flush=True)
     hub.meta["source"] = args.source
     print(f"universe {hub.N} stocks, baseline days {base['days'][0]}..{base['days'][-1]}, options {'from ' + hub.opt['day'] if hub.opt else 'none'}", flush=True)
     events = sorted(((b["t"], t, b["c"]) for t, rows in sec.items() for b in rows if b["t"] >= hub.open_ms - 3600_000), key=lambda x: x[0])
@@ -162,7 +174,11 @@ async def run(args):
 
     async def handler(ws):
         hub.clients.add(ws)
-        await ws.send(json.dumps(dict(type="init", meta=hub.meta, history=hub.frames[-args.history:]), separators=(",", ":")))
+        today = np.array([f["price"] for f in hub.frames], dtype=float) if hub.frames else np.zeros((0, hub.N))
+        today = np.where(np.isfinite(today), today, np.nan).astype(np.float32)
+        await ws.send(json.dumps(dict(type="init", meta=hub.meta, history=hub.frames[-args.history:],
+                                      hist_b64=hub.hist_b64, today_b64=base64.b64encode(today.tobytes()).decode(), today_n=int(today.shape[0]),
+                                      today_k0=int(hub.frames[0]["k"]) if hub.frames else 0), separators=(",", ":")))
         try: await ws.wait_closed()
         finally: hub.clients.discard(ws)
 

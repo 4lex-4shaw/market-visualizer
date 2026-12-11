@@ -1,5 +1,5 @@
 """Headless check of the web app with Playwright/Chromium: loads a replay, checks console errors, exercises playback,
-the view toggle, axis dropdowns, lasso and the drilldown, and writes screenshots to output/.
+the Cluster and Risk views, axis dropdowns, lasso and the drilldown, and writes screenshots to output/.
 Usage: python scripts/check_app.py [replay file relative to repo root] [--live ws://127.0.0.1:8765]"""
 import os, sys, time, threading, functools, http.server, socketserver, pathlib
 from playwright.sync_api import sync_playwright
@@ -14,7 +14,7 @@ srv = socketserver.TCPServer(("127.0.0.1", 0), functools.partial(Q, directory=st
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 errs = []
 with sync_playwright() as p:
-    b = p.chromium.launch(executable_path=os.environ.get("CHROME", "/usr/bin/google-chrome"), headless=True)
+    b = p.chromium.launch(executable_path=os.environ.get("CHROME", "/usr/bin/google-chrome"), headless=True, args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
     pg = b.new_page(viewport={"width": 1680, "height": 980}, device_scale_factor=1)
     pg.on("console", lambda m: errs.append(m.type + ": " + m.text) if m.type in ("error", "warning") else None)
     pg.on("pageerror", lambda e: errs.append("pageerror: " + str(e)))
@@ -22,6 +22,7 @@ with sync_playwright() as p:
         pg.goto(f"http://127.0.0.1:{port}/app/index.html?live=1")
         pg.evaluate(f"localStorage.mvWs = '{live}'"); pg.goto(f"http://127.0.0.1:{port}/app/index.html?live=1")
         pg.wait_for_function("window.mv && mv.S.mode === 'live' && mv.S.frames.length > 0", timeout=180000)
+        pg.keyboard.press("2")   # the default view is Ribbons 3D (checked by check_ribbons.py); this script covers Cluster and Risk
         n0 = pg.evaluate("mv.S.frames.length"); pg.wait_for_timeout(16000); n1 = pg.evaluate("mv.S.frames.length")
         print("live frames", n0, "->", n1, "clock", pg.inner_text("#clock"), "status", pg.inner_text("#status"))
         pg.screenshot(path=str(R / "output/live_cluster.png"))
@@ -30,6 +31,7 @@ with sync_playwright() as p:
     else:
         pg.goto(f"http://127.0.0.1:{port}/app/index.html?data=../{data}")
         pg.wait_for_function("window.mv && mv.S.meta !== null && document.getElementById('loader').style.display === 'none'", timeout=120000)
+        pg.keyboard.press("2")   # the default view is Ribbons 3D (checked by check_ribbons.py); this script covers Cluster and Risk
         print("loaded N", pg.evaluate("mv.S.N"), "T", pg.evaluate("mv.S.T"))
         k0 = pg.evaluate("mv.S.k"); pg.select_option("#speed", "60"); pg.click("#play"); pg.wait_for_timeout(3000); pg.click("#play")
         k1 = pg.evaluate("mv.S.k"); print("playback advanced", k0, "->", k1)

@@ -1,11 +1,16 @@
 # market-visualizer
 
-A new way to watch intraday moves across the S&P 500 at 5-second frequency. Every stock is a circle that floats near the
-anchor of its GICS industry group, and its distance from the anchor shows how far it has decoupled from its peers.
-Circle size, flashes, rings, wobble and halos carry market cap, the last tick, volatility, vol of vol, implied vol,
-skew and the implied-to-realised vol ratio at the same time.
+A new way to watch intraday moves across the S&P 500 at 5-second frequency. The main view (Ribbons 3D) draws the 11
+GICS sectors as side-by-side ribbons in an isometric 3D chart, each ribbon as wide as the sector's market cap, scrolling
+left one 5 s step at a time over a trailing 7, 14, 21 or 28 trading-day window. Click a sector to see its stocks the same way.
+Two secondary views (Cluster and Risk) place every stock as a circle near the anchor of its GICS industry group and encode
+market cap, the last tick, volatility, vol of vol, implied vol, skew and the implied-to-realised vol ratio.
 
 The same metric engine runs on a recorded session (Replay) or on a stream of 1-second bars (Live).
+
+![ribbons 3D, sectors](docs/ribbons_top.png)
+
+![ribbons 3D, Information Technology with the AAPL drilldown](docs/ribbons_sector.png)
 
 ![cluster view](docs/cluster.png)
 
@@ -15,7 +20,36 @@ The same metric engine runs on a recorded session (Replay) or on a stream of 1-s
 
 ## What you see
 
-**Cluster view**
+**Ribbons 3D** (default tab, key 1)
+- **Camera**: orthographic, looking down the (1, 1, 1) diagonal, so time (X), return (Y) and the lanes (Z) sit at 45 degrees
+  to the screen. Drag to orbit, right-drag to pan, wheel to zoom. Reset isometric (key I) returns to the start view.
+- **Top level**: 11 ribbons, one per GICS sector, cap-weighted and chain-linked (weights = shares x previous price, so a
+  5 s return is the cap-weighted mean of its stocks' 5 s returns). Lane width is linear in sector market cap with a floor
+  of 4.5% of the depth, so Real Estate and Materials stay visible. The largest sector sits at the back.
+- **Sector level**: click a ribbon, or zoom past 2.6x while hovering it, to show that sector's stocks. Lane width there is
+  proportional to the square root of market cap with a 1.2% floor, because linear widths would leave most of a sector's
+  76 lanes under a pixel wide. The breadcrumb, Esc or Backspace goes back up.
+- **Height**: cumulative return since the first point of the window. Ribbon tops tint toward green or red with the size
+  of the move. The head box at each ribbon's leading edge flashes on every 5 s tick.
+- **Windows**: 7d / 14d / 21d / 28d buttons. A window is that many trading sessions of 5 s steps (4,680 per full session).
+- **FIFO**: on every 5 s tick the newest point enters at the right edge and the oldest leaves the left edge; between ticks
+  the whole chart slides one step left so the motion is continuous. In Replay the tick rate follows the playback speed.
+- **Time axis**: Time: focus (default) gives the last hour 22% of the width so 5 s moves are visible next to four weeks
+  of history; Time: linear spaces all trading time evenly. Overnight gaps are removed in both.
+- **Click a stock** (sector level) to open the same drilldown panel as the other views: intraday price, correlation,
+  relative vol, 60d and 30d IV, IV/RV, skew and the link to its 3-statement model in Google Sheets.
+
+**Decimation** (what is drawn, and why). The browser holds 1-minute closes for the 28 prior sessions (built from Massive
+1-second bars) and every 5 s close for the current session. A 28-day window at 5 s would be 131,040 points per ribbon and
+about 10 million vertices at sector level, so the view draws:
+- the last hour (720 steps) at full 5 s resolution;
+- older data as the close of fixed buckets: 5 minutes (7d), 10 minutes (14d), 15 minutes (21d), 20 minutes (28d).
+Buckets are aligned to absolute trading time, so a point does not change value as the window scrolls; one bucket drops off
+the left edge each time a whole bucket of new steps has arrived. Every drawn point is a real close at that timestamp (no
+averaging or smoothing), so drawn highs and lows inside a bucket can be missed. The info line at the bottom left states
+the bucket size in use. About 1,260 points per ribbon are drawn in every window.
+
+**Cluster view** (key 2)
 - **Anchors**: the 25 GICS industry groups, ordered by GICS code so related groups sit next to each other.
 - **Distance from anchor**: 1 minus the stock's rolling correlation with a leave-one-out, cap-weighted basket of its
   industry group. A stock trading on its own news drifts outward; when the market moves as one block everything collapses inward.
@@ -28,7 +62,7 @@ The same metric engine runs on a recorded session (Replay) or on a stream of 1-s
 - **Halo**: 60-day IV divided by 20-day realised vol, blue where options are cheap and orange where they are rich.
 - **Trails**: the last 15 positions. Positions ease between updates. The 40 largest caps are labelled.
 
-**Risk view** (key V): a scatter with selectable axes: relative vol, vol of vol, 60d IV, IV/RV, skew, correlation.
+**Risk view** (key 3; V toggles Cluster and Risk): a scatter with selectable axes: relative vol, vol of vol, 60d IV, IV/RV, skew, correlation.
 Drag on empty space to lasso; the selection stays highlighted when you switch views. Esc clears.
 
 **Drilldown**: click a stock for its intraday price, correlation, relative vol, 60d and 30d IV, IV/RV and skew over the
@@ -80,9 +114,12 @@ No vendor data, replay files or keys are in this repository. You build replay fi
     python scripts/s05a_select_options.py 2026-12-09
     #   python scripts/pc_extract_opra.py <cbbo-1m file> selected_instruments_<day>.csv.gz opra_sel5_<day>.parquet  -> data/opra/
     python scripts/s05_options.py 2026-12-09
-    python scripts/s04_build_replay.py 2026-12-09   # writes output/replay_<day>.mvz
+    # 28 prior sessions of 1 s bars for the Ribbons 3D history (about 17 minutes and 1.1 GB for 30 sessions x 504 tickers)
+    python scripts/s06_fetch_history.py 2026-10-29 2026-12-10   # cache: data/raw/sec_hist/<day>/sec/<ticker>.json.gz
+    python scripts/s07_build_history.py 2026-10-29 2026-12-10   # 5 s close grids: data/derived/hist5s/<day>.npz (about 3.4 MB/day)
+    python scripts/s04_build_replay.py 2026-12-09   # writes output/replay_<day>.mvz (adds 1-minute closes for the 28 prior sessions)
 
-docs/index.html is a copy of app/index.html for GitHub Pages (cp app/index.html docs/index.html after edits).
+docs/ holds a copy of app/index.html, app/ribbons.js and app/vendor/ (three.js r170, MIT) for GitHub Pages; copy them after edits.
 
 Open it: run python -m http.server 8000 in the repo root, then go to
 http://localhost:8000/app/index.html?data=../output/replay_2026-12-09.mvz . Without ?data= the page asks for a local
@@ -91,9 +128,11 @@ http://localhost:8000/app/index.html?data=../output/replay_2026-12-09.mvz . With
 ## Live mode
 
     python scripts/live_server.py --source massive-delayed            # full universe, 15-minute delayed, back-filled from the open
-    python scripts/live_server.py --source tiingo-iex --tickers AAPL,MSFT,NVDA   # real-time IEX mids
+    python scripts/live_server.py --source tiingo-iex --tickers AAPL,MSFT,NVDA   # real-time IEX last prices
     python scripts/live_server.py --source replay --day 2026-12-09 --speed 60    # same engine over a recorded day
 
+On start the server loads the 28 most recent sessions before --day that exist in data/derived/hist5s (run s06 and
+s07 first; the info line shows the first and last history session) and sends them with today's frames so the ribbons open with full history.
 The server computes metrics incrementally and pushes one snapshot for every stock each 5 s on ws://127.0.0.1:8765.
 In the app press Live (or open index.html?live=1). Live options IV and skew show the last OPRA-derived snapshot with
 its age, because no real-time options feed is wired yet.
@@ -107,6 +146,8 @@ file or connect it to a live server running on your own machine (ws://localhost:
 
     python scripts/check_app.py output/replay_2026-12-09.mvz     # headless Chrome: console errors, playback, view toggle, lasso, drilldown, screenshots
     python scripts/check_app.py --live ws://127.0.0.1:8765
+    python scripts/check_ribbons.py output/replay_2026-12-09.mvz # Ribbons 3D: FIFO, windows, drill-down, stock panel, screenshots
+    python scripts/check_ribbons.py --live ws://127.0.0.1:8765
 
 ## Known limitations
 
@@ -114,4 +155,7 @@ file or connect it to a live server running on your own machine (ws://localhost:
   5 s returns are lumpy and their short-horizon correlation is biased low.
 - Options metrics are computed every 5 minutes from 1-minute consolidated BBO snapshots; names with sparse or wide
   quotes have no IV or skew.
+- Ribbons 3D shows prior sessions at 1-minute resolution in the browser (5 s grids exist on disk), to keep the replay
+  file at about 24 MB and the live init message small. Only the current session is at 5 s.
+- History sessions skip 2026-11-26 (Thanksgiving); 2026-11-27 is a half session (2,520 steps).
 - Market cap uses the latest SEC cover shares, not the share count on the session date.

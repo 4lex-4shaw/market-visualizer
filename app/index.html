@@ -33,6 +33,18 @@ button.on{background:#25406a;border-color:#3d6db3}
 #status{color:var(--mut);margin-left:4px;white-space:nowrap}
 .sep{width:1px;height:24px;background:var(--line)}
 .model a{color:var(--acc)}
+#three{position:absolute;inset:0;display:none}
+#three canvas{display:block}
+#threeLabels,#threeAxis{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.lab{position:absolute;left:0;top:0;white-space:nowrap;font:600 11.5px -apple-system,Segoe UI,Roboto,sans-serif;color:#e6ebf3;background:rgba(11,14,20,.72);border-left:3px solid #888;padding:1px 5px;border-radius:3px}
+.lab.stock{font-size:10.5px;font-weight:500}
+.lab.axis{background:none;border:none;color:#8793a8;font:11px ui-monospace,Menlo,Consolas,monospace}
+#rbBar{position:absolute;left:10px;right:10px;top:8px;display:none;align-items:center;gap:10px;z-index:4;pointer-events:none}
+#rbBar>*{pointer-events:auto}
+#crumb{background:rgba(18,23,34,.92);border:1px solid var(--line);border-radius:6px;padding:5px 10px}
+#crumb a{color:var(--acc)} .mut{color:var(--mut)}
+#rbInfo{position:absolute;left:10px;bottom:10px;z-index:4;background:rgba(18,23,34,.92);border:1px solid var(--line);border-radius:6px;padding:6px 10px;color:var(--mut);font-size:11px;max-width:760px}
+.tabs button{border-radius:0;margin-left:-1px}.tabs button:first-child{border-radius:5px 0 0 5px}.tabs button:last-child{border-radius:0 5px 5px 0}
 </style></head><body>
 <div id="bar">
  <b class="t">market-visualizer</b>
@@ -44,11 +56,15 @@ button.on{background:#25406a;border-color:#3d6db3}
  <span id="clock">--:--:--</span>
  <span id="idx"></span>
  <div class="sep"></div>
- <button id="view" title="V">Risk view</button>
+ <span class="tabs"><button id="tRib" class="on" title="1">Ribbons 3D</button><button id="tClu" title="2">Cluster</button><button id="view" title="3 or V">Risk</button></span>
  <span id="axes">x <select id="ax"></select> y <select id="ay"></select></span>
  <span id="status"></span>
 </div>
 <div id="main"><canvas id="cv"></canvas>
+ <div id="three"><div id="threeAxis"></div><div id="threeLabels"></div></div>
+ <div id="rbBar"><div id="crumb"></div><span id="winBtns" class="tabs"><button data-d="7" class="on">7d</button><button data-d="14">14d</button><button data-d="21">21d</button><button data-d="28">28d</button></span>
+  <button id="rbAxis" title="focus = last hour expanded at 5 s; linear = uniform trading time">Time: focus</button><button id="rbReset" title="I">Reset isometric</button></div>
+ <div id="rbInfo"></div>
  <div id="legend"></div>
 </div>
 <div id="tip"></div>
@@ -88,7 +104,7 @@ function parseMvz(buf) {
   return { meta, A };
 }
 // ---------- state ----------
-const S = { mode: "replay", meta: null, N: 0, T: 0, k: 0, playing: false, speed: 10, view: "cluster", hover: -1, sel: null, drill: -1,
+const S = { mode: "replay", meta: null, N: 0, T: 0, k: 0, playing: false, speed: 10, view: "ribbons", hover: -1, sel: null, drill: -1,
             lastStepWall: performance.now(), frames: [], live: null, liveFollow: true, optFrames: [] };
 let D = null; // replay arrays
 const METRICS = {
@@ -151,7 +167,7 @@ function layoutAnchors() {
 function radiusFor(cap) { return Math.max(3.2, S.rScale * Math.sqrt(cap)); }
 function computeTargets(f) {
   const N = S.N; const opt = f.opt;
-  if (S.view === "cluster") {
+  if (S.view !== "risk") {
     for (let i = 0; i < N; i++) {
       const a = anchors[S.meta.group[i]]; let c = f.corr[i]; if (!isFinite(c)) c = 0;
       const d = (0.12 + 0.88 * Math.min(1, Math.max(0, 1 - c))) * S.cellR;
@@ -193,6 +209,7 @@ function ivrvColor(x, a) { // diverging: blue cheap (<1) .. grey .. orange rich 
   return "rgba(" + c0.map((v, k) => Math.round(v + (c1[k] - v) * s)).join(",") + "," + a + ")";
 }
 function draw(now) {
+  if (S.view === "ribbons") return;
   ctx.clearRect(0, 0, W, H);
   if (!S.meta) return;
   const f = frame(S.k); if (!f) return;
@@ -293,7 +310,8 @@ function setStep(k, fromPlay) {
   st += om && om.j !== undefined && om.j >= 0 || (om && S.mode === "live") ? "| options age " + fmtAge(om.age) : "| options: n/a";
   document.getElementById("status").textContent = st;
   if (S.drill >= 0) drawDrill();
-  if (S.hover >= 0) showTip(S.hover, S.tipX, S.tipY);
+  if (S.hover >= 0 && S.view !== "ribbons") showTip(S.hover, S.tipX, S.tipY);
+  if (window.mvHooks && mvHooks.step) mvHooks.step(k);
 }
 function fmtAge(s) { if (!isFinite(s)) return "n/a"; if (s < 90) return Math.round(s) + "s"; if (s < 5400) return Math.round(s / 60) + "m"; if (s < 172800) return (s / 3600).toFixed(1) + "h"; return (s / 86400).toFixed(1) + "d"; }
 let acc = 0, lastT = performance.now();
@@ -354,9 +372,20 @@ window.addEventListener("mouseup", () => { if (!S.lasso) return; const L = S.las
   const s = new Set(); for (let i = 0; i < S.N; i++) if (inPoly(pos[2 * i], pos[2 * i + 1], L)) s.add(i); S.sel = s.size ? s : null; });
 function inPoly(x, y, P) { let c = false; for (let i = 0, j = P.length - 1; i < P.length; j = i++) { const [xi, yi] = P[i], [xj, yj] = P[j]; if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c; } return c; }
 window.addEventListener("keydown", ev => { if (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT") return;
-  if (ev.key === "v" || ev.key === "V") toggleView(); else if (ev.key === " ") { ev.preventDefault(); togglePlay(); } else if (ev.key === "Escape") { S.sel = null; closeDrill(); }
+  if (ev.key === "v" || ev.key === "V") toggleView(); else if (ev.key === "1") setView("ribbons"); else if (ev.key === "2") setView("cluster"); else if (ev.key === "3") setView("risk"); else if (ev.key === " ") { ev.preventDefault(); togglePlay(); } else if (ev.key === "Escape") { S.sel = null; closeDrill(); }
   else if (ev.key === "ArrowRight") setStep(S.k + 12); else if (ev.key === "ArrowLeft") setStep(S.k - 12); });
-function toggleView() { S.view = S.view === "cluster" ? "risk" : "cluster"; document.getElementById("view").textContent = S.view === "cluster" ? "Risk view" : "Cluster view";
+function setView(v) {
+  S.view = v; const rib = v === "ribbons";
+  document.getElementById("tRib").classList.toggle("on", rib); document.getElementById("tClu").classList.toggle("on", v === "cluster"); document.getElementById("view").classList.toggle("on", v === "risk");
+  document.getElementById("cv").style.display = rib ? "none" : "block"; document.getElementById("rbInfo").style.display = rib ? "block" : "none";
+  document.getElementById("legend").style.display = v === "cluster" ? "block" : "none"; document.getElementById("axes").style.display = v === "risk" ? "flex" : "none";
+  if (window.mvHooks && mvHooks.setActive) mvHooks.setActive(rib);
+  if (!rib && S.meta) { for (const t of trails) t.length = 0; computeTargets(frame(S.k)); for (let i = 0; i < 2 * S.N; i++) pos[i] = tgt[i]; }
+}
+document.getElementById("tRib").onclick = () => setView("ribbons");
+document.getElementById("tClu").onclick = () => setView("cluster");
+function toggleView() { setView(S.view === "risk" ? "cluster" : "risk"); return;
+  S.view = S.view === "cluster" ? "risk" : "cluster"; document.getElementById("view").textContent = S.view === "cluster" ? "Risk view" : "Cluster view";
   document.getElementById("view").classList.toggle("on", S.view === "risk"); document.getElementById("axes").style.display = S.view === "risk" ? "flex" : "none";
   document.getElementById("legend").style.display = S.view === "risk" ? "none" : "block";
   for (const t of trails) t.length = 0; computeTargets(frame(S.k)); }
@@ -447,7 +476,8 @@ async function loadReplay(src) {
   const buf = src instanceof File ? await src.arrayBuffer() : await (await fetch(src)).arrayBuffer();
   const { meta, A } = parseMvz(await gunzipIfNeeded(buf));
   D = A; cache.clear(); S.mode = "replay"; initMeta(meta); computeRanges();
-  document.getElementById("loader").style.display = "none"; setStep(Math.min(S.T - 1, 2400)); for (let i = 0; i < 2 * S.N; i++) pos[i] = tgt[i];
+  { const hook = () => mvHooks.replayLoaded(meta, A); window.mvHooks = window.mvHooks || {}; if (mvHooks.replayLoaded) hook(); else mvHooks.pending = hook; }
+  document.getElementById("loader").style.display = "none"; setView(S.view); setStep(Math.min(S.T - 1, 2400)); for (let i = 0; i < 2 * S.N; i++) pos[i] = tgt[i];
 }
 function showLoader(msg) {
   const L = document.getElementById("loader"); L.style.display = "flex";
@@ -464,9 +494,10 @@ function connectLive(url) {
   document.getElementById("status").textContent = "connecting " + url;
   ws.onmessage = ev => {
     const msg = JSON.parse(ev.data);
-    if (msg.type === "init") { S.mode = "live"; S.frames = []; cache.clear(); S.live.delayed = !!msg.meta.delayed; initMeta(msg.meta); S.ranges = {}; document.getElementById("loader").style.display = "none";
-      for (const fr of msg.history || []) S.frames.push(decodeLive(fr)); if (S.frames.length) { computeRanges(); setStep(S.frames.length - 1); for (let i = 0; i < 2 * S.N; i++) pos[i] = tgt[i]; } }
-    else if (msg.type === "frame") { S.frames.push(decodeLive(msg)); if (S.frames.length % 12 === 1) computeRanges(); if (S.liveFollow) setStep(S.frames.length - 1, true); else document.getElementById("scrub").max = S.frames.length - 1; }
+    if (msg.type === "init") { S.mode = "live"; S.frames = []; cache.clear(); S.live.delayed = !!msg.meta.delayed; initMeta(msg.meta); S.ranges = {}; document.getElementById("loader").style.display = "none"; setView(S.view);
+      for (const fr of msg.history || []) S.frames.push(decodeLive(fr));
+      { const hook = () => mvHooks.liveInit(msg); window.mvHooks = window.mvHooks || {}; if (mvHooks.liveInit) hook(); else mvHooks.pending = hook; } if (S.frames.length) { computeRanges(); setStep(S.frames.length - 1); for (let i = 0; i < 2 * S.N; i++) pos[i] = tgt[i]; } }
+    else if (msg.type === "frame") { S.frames.push(decodeLive(msg)); if (window.mvHooks && mvHooks.liveFrame) mvHooks.liveFrame(msg.price); if (S.frames.length % 12 === 1) computeRanges(); if (S.liveFollow) setStep(S.frames.length - 1, true); else document.getElementById("scrub").max = S.frames.length - 1; }
   };
   ws.onclose = () => { document.getElementById("status").textContent = "live connection closed (" + url + ")"; if (!S.meta || S.mode !== "live") showLoader("Live server not reachable at " + url); };
   ws.onerror = () => {};
@@ -488,4 +519,7 @@ async function start() {
 }
 window.mv = { S, get pos() { return pos; }, setStep, openDrill, updPlay, frame };
 requestAnimationFrame(loop); start();
-</script></body></html>
+</script>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js","three/addons/controls/OrbitControls.js":"./vendor/OrbitControls.js"}}</script>
+<script type="module" src="./ribbons.js"></script>
+</body></html>
