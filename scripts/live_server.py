@@ -7,6 +7,10 @@ Sources
                             "You don't have access real-time data". Before streaming, today's session so far is
                             back-filled from Massive REST 1-second aggregates so the engine and the browser start warm.
   --source massive-realtime wss://socket.massive.com/stocks (needs a real-time plan).
+  --source tiingo-iex       Tiingo IEX real-time top of book (token /workspace/.secrets/tiingo_token.txt or TIINGO_TOKEN).
+                            Real time, but IEX only (a few percent of consolidated volume): the mid price is used when
+                            IEX shows a two-sided quote, otherwise the last IEX trade. The engine is warmed with the
+                            Massive delayed back-fill and the 15-minute gap is skipped in one step.
   --source replay           Re-streams a recorded day's 1-second bars from data/raw/sec at --speed x real time.
 Options: no real-time options source is wired, so the latest OPRA-derived snapshot in data/derived/options_<day>.npz is
 sent with its age in seconds.
@@ -143,6 +147,7 @@ async def run(args):
     if len(sp):
         sp["d"] = pd.to_datetime(sp.t, unit="ms"); base["spy_prev"] = float(sp[sp.d < pd.Timestamp(day)].c.iloc[-1])
     hub = Hub(u, day, base, delayed=(args.source == "massive-delayed"))
+    hub.meta["source"] = args.source
     print(f"universe {hub.N} stocks, baseline days {base['days'][0]}..{base['days'][-1]}, options {'from ' + hub.opt['day'] if hub.opt else 'none'}", flush=True)
     events = sorted(((b["t"], t, b["c"]) for t, rows in sec.items() for b in rows if b["t"] >= hub.open_ms - 3600_000), key=lambda x: x[0])
 
@@ -170,9 +175,16 @@ async def run(args):
             await broadcast(hub.step_until(g)); await asyncio.sleep(5.0 / args.speed)
         return
     # back-fill today's session so far, then stream
-    for s, t, c in events: hub.on_bar(t, s, c)
-    hub.step_until(hub.latest - 1000)
+    ei = 0
+    while ei < len(events):   # interleave bars and 5 s steps so the per-stock buffers never drop unprocessed bars
+        g = hub.next_grid
+        while ei < len(events) and events[ei][0] + 1000 <= g: hub.on_bar(events[ei][1], events[ei][0], events[ei][2]); ei += 1
+        if ei >= len(events): break
+        hub.step_until(g)
+        if g > hub.open_ms + STEPS_PER_DAY * 5000: break
     print(f"back-filled {len(hub.frames)} frames up to {pd.Timestamp(hub.next_grid - 5000, unit='ms', tz='UTC').tz_convert(ET):%H:%M:%S} ET", flush=True)
+    if args.source == "tiingo-iex":
+        await run_tiingo(hub, broadcast); return
     url = "wss://delayed.massive.com/stocks" if args.source == "massive-delayed" else "wss://socket.massive.com/stocks"
     subs = ",".join("A." + t for t in list(hub.tick) + ["SPY"])
     while True:
@@ -197,9 +209,42 @@ async def run(args):
         except Exception as ex:
             print("feed error, reconnecting:", repr(ex)[:200], flush=True); await asyncio.sleep(5)
 
+def tiingo_token():
+    v = os.environ.get("TIINGO_TOKEN")
+    return v.strip() if v else pathlib.Path("/workspace/.secrets/tiingo_token.txt").read_text().strip()
+
+async def run_tiingo(hub, broadcast):
+    tmap = {t.lower().replace(".", "-"): t for t in list(hub.tick) + ["SPY"]}
+    now_grid = int(time.time() * 1000) // 5000 * 5000
+    if hub.next_grid < now_grid:
+        hub.next_grid = now_grid   # skip the delayed-feed gap
+    while True:
+        try:
+            async with websockets.connect("wss://api.tiingo.com/iex", max_size=None, open_timeout=20) as feed:
+                await feed.send(json.dumps({"eventName": "subscribe", "authorization": tiingo_token(),
+                                            "eventData": {"thresholdLevel": 5, "tickers": list(tmap)}}))
+                last_emit = time.time(); n = 0
+                while True:
+                    try: raw = await asyncio.wait_for(feed.recv(), 1.0)
+                    except asyncio.TimeoutError: raw = None
+                    if raw:
+                        m = json.loads(raw)
+                        if m.get("messageType") == "A":
+                            d = m["data"]; sym = tmap.get(str(d[3]).lower())
+                            if sym:
+                                ts = int(pd.Timestamp(d[1]).value // 10**6)
+                                px = d[6] if d[0] == "Q" and d[6] else (d[9] if d[0] == "T" else None)
+                                if px: hub.on_bar(sym, ts - 1000, float(px)); n += 1
+                    if time.time() - last_emit >= 5:
+                        last_emit = time.time(); fr = hub.step_until(int(time.time() * 1000) // 5000 * 5000)
+                        await broadcast(fr)
+                        if fr: print(f"frame {fr[-1]['k']} {pd.Timestamp(fr[-1]['t'], unit='ms', tz='UTC').tz_convert(ET):%H:%M:%S} ET updates {n} clients {len(hub.clients)}", flush=True)
+        except Exception as ex:
+            print("tiingo error, reconnecting:", repr(ex)[:200], flush=True); await asyncio.sleep(5)
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--source", default="massive-delayed", choices=["massive-delayed", "massive-realtime", "replay"])
+    ap.add_argument("--source", default="massive-delayed", choices=["massive-delayed", "massive-realtime", "tiingo-iex", "replay"])
     ap.add_argument("--day"); ap.add_argument("--tickers"); ap.add_argument("--speed", type=float, default=10)
     ap.add_argument("--host", default="127.0.0.1"); ap.add_argument("--port", type=int, default=8765); ap.add_argument("--history", type=int, default=720)
     asyncio.run(run(ap.parse_args()))

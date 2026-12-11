@@ -9,8 +9,8 @@ Per stock, vectorised over N stocks:
   relvol    sqrt(var5 / base_var5[time of day])
   rv1m      rolling 1-minute realised vol (last 12 r5), sampled every step into a 1-hour ring buffer (720)
   vov       std(rv1m over last hour) / mean(rv1m over last hour), then EWMA-smoothed with half-life VOV_HL steps
-  corr      EWMA correlation (half-life CORR_HL steps) of the stock's 30 s return with the leave-one-out,
-            cap-weighted 30 s return of its GICS industry group; updated every step on overlapping 30 s returns,
+  corr      EWMA correlation (half-life CORR_HL steps) of the stock's 60 s return with the leave-one-out,
+            cap-weighted 60 s return of its GICS industry group; updated every step on overlapping 30 s returns,
             seeded from 1-minute returns over the prior 20 sessions.
 """
 import numpy as np
@@ -18,7 +18,7 @@ import numpy as np
 STEPS_PER_DAY = 4680  # 6.5 h / 5 s
 ANN = STEPS_PER_DAY * 252
 VOL_HL, CORR_HL, VOV_HL = 60, 360, 120   # 5 min, 30 min, 10 min
-CORR_K = 6                               # 30 s returns
+CORR_K = 12                              # 60 s returns (coarser returns limit the Epps effect on sparse names)
 VOV_WIN, RV_WIN = 720, 12                # 1 hour of 1-minute vols
 
 def lam(hl): return 0.5 ** (1.0 / hl)
@@ -26,13 +26,13 @@ def lam(hl): return 0.5 ** (1.0 / hl)
 class Engine:
     def __init__(self, group_idx, weights, base_var5, seed):
         """group_idx: (N,) int industry-group id; weights: (N,) cap weights; base_var5: (N, 390) baseline per-5s
-        variance by minute of day; seed: dict with cxx, cyy, cxy (N,) at 30 s scale."""
+        variance by minute of day; seed: dict with cxx, cyy, cxy (N,) at the CORR_K return scale."""
         self.N = len(group_idx); self.g = np.asarray(group_idx); self.w = np.asarray(weights, float)
         self.G = int(self.g.max()) + 1
         self.base = np.asarray(base_var5, float)
         self.var5 = self.base[:, 0].copy()
         self.cxx, self.cyy, self.cxy = (np.asarray(seed[k], float).copy() for k in ("cxx", "cyy", "cxy"))
-        self.hist = np.full((CORR_K + 1, self.N), np.nan)   # last 7 log prices for 30 s returns
+        self.hist = np.full((CORR_K + 1, self.N), np.nan)   # last CORR_K+1 log prices
         self.r2buf = np.zeros((RV_WIN, self.N)); self.rvbuf = np.full((VOV_WIN, self.N), np.nan)
         self.vov = np.full(self.N, np.nan); self.lp = np.full(self.N, np.nan); self.k = 0
 
@@ -59,7 +59,7 @@ class Engine:
             raw = np.where((n_ok >= 60) & (mu > 0), sd / mu, np.nan)
         b = lam(VOV_HL)
         self.vov = np.where(np.isfinite(self.vov), np.where(np.isfinite(raw), b * self.vov + (1 - b) * raw, self.vov), raw)
-        # correlation with leave-one-out cap-weighted group basket, 30 s returns
+        # correlation with leave-one-out cap-weighted group basket, CORR_K-step returns
         self.hist = np.roll(self.hist, -1, 0); self.hist[-1] = lp
         x = self.hist[-1] - self.hist[0]
         okx = np.isfinite(x); x0 = np.where(okx, x, 0.0); w = np.where(okx, self.w, 0.0)

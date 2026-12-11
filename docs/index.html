@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>market-visualizer</title>
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#0b0e14;--panel:#121722;--line:#232b3a;--fg:#d7dde8;--mut:#7f8aa0;--up:#2ecc71;--dn:#ff4d4d;--acc:#5aa9ff}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:12px/1.35 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;overflow:hidden}
+#bar{position:absolute;left:0;right:0;top:0;height:46px;display:flex;align-items:center;gap:10px;padding:0 12px;background:var(--panel);border-bottom:1px solid var(--line);z-index:5}
+#bar b.t{font-size:14px;letter-spacing:.3px;margin-right:6px}
+button,select,input[type=text]{background:#1a2130;color:var(--fg);border:1px solid #2c3547;border-radius:5px;padding:4px 8px;font:inherit;cursor:pointer}
+button.on{background:#25406a;border-color:#3d6db3}
+#scrub{flex:1;min-width:120px;accent-color:var(--acc)}
+#clock{font:600 15px ui-monospace,Menlo,Consolas,monospace;min-width:92px}
+#idx{font:12px ui-monospace,Menlo,Consolas,monospace;min-width:300px;white-space:nowrap}
+.pos{color:var(--up)}.neg{color:var(--dn)}
+#main{position:absolute;left:0;top:46px;right:0;bottom:0}
+#cv{position:absolute;left:0;top:0;width:100%;height:100%;cursor:crosshair}
+#tip{position:absolute;pointer-events:none;background:rgba(14,18,27,.96);border:1px solid #34405a;border-radius:6px;padding:8px 10px;display:none;z-index:8;min-width:220px;font:11.5px ui-monospace,Menlo,Consolas,monospace}
+#tip h4{margin:0 0 4px;font:600 13px -apple-system,Segoe UI,Roboto,sans-serif}
+#tip table{border-collapse:collapse}#tip td{padding:0 8px 0 0}#tip td:first-child{color:var(--mut)}
+#side{position:absolute;top:46px;right:0;bottom:0;width:400px;background:var(--panel);border-left:1px solid var(--line);transform:translateX(100%);transition:transform .2s;z-index:6;overflow-y:auto;padding:12px 14px}
+#side.open{transform:none}
+#side h3{margin:0;font-size:16px}#side .sub{color:var(--mut);margin:2px 0 8px}
+#side .x{position:absolute;right:10px;top:8px}
+.ch{margin:6px 0 2px;color:var(--mut);font-size:11px;display:flex;justify-content:space-between}
+.ch b{color:var(--fg);font-weight:600}
+#side canvas{width:100%;height:92px;display:block;background:#0e131c;border:1px solid #1d2533;border-radius:4px}
+#legend{position:absolute;left:10px;bottom:10px;background:rgba(18,23,34,.92);border:1px solid var(--line);border-radius:6px;padding:8px 10px;z-index:4;max-width:560px;color:var(--mut);font-size:11px}
+#legend b{color:var(--fg)}
+#axes{display:none;gap:6px;align-items:center}
+#loader{position:absolute;inset:46px 0 0 0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;z-index:9;background:var(--bg)}
+#loader .box{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:18px 22px;max-width:560px;line-height:1.6}
+#status{color:var(--mut);margin-left:4px;white-space:nowrap}
+.sep{width:1px;height:24px;background:var(--line)}
+.model a{color:var(--acc)}
+</style></head><body>
+<div id="bar">
+ <b class="t">market-visualizer</b>
+ <button id="mReplay" class="on" title="Replay a recorded session">Replay</button><button id="mLive" title="Connect to the local live server">Live</button>
+ <div class="sep"></div>
+ <button id="play" title="Space">Play</button>
+ <select id="speed"><option value="1">1x</option><option value="10" selected>10x</option><option value="60">60x</option></select>
+ <input id="scrub" type="range" min="0" max="0" value="0">
+ <span id="clock">--:--:--</span>
+ <span id="idx"></span>
+ <div class="sep"></div>
+ <button id="view" title="V">Risk view</button>
+ <span id="axes">x <select id="ax"></select> y <select id="ay"></select></span>
+ <span id="status"></span>
+</div>
+<div id="main"><canvas id="cv"></canvas>
+ <div id="legend"></div>
+</div>
+<div id="tip"></div>
+<div id="side"><button class="x" id="close">Close</button><div id="sideBody"></div></div>
+<div id="loader"><div class="box" id="loadBox">Loading replay file...</div></div>
+<script>
+"use strict";
+// ---------- data decoding (format: scripts/pack.py) ----------
+const dq = {
+  tick: q => q / 15,
+  relvol: q => q === 0 ? NaN : Math.pow(2, (q - 1) / 30 - 4),
+  vol: q => q === 0 ? NaN : Math.pow(2, (q - 1) / 30 - 6),
+  vov: q => q === 255 ? NaN : q / 100,
+  corr: q => q === -128 ? NaN : q / 127,
+};
+const TYPES = { "|i1": Int8Array, "|u1": Uint8Array, "<f4": Float32Array, "<i2": Int16Array, "<u2": Uint16Array, "<i4": Int32Array };
+async function gunzipIfNeeded(buf) {
+  const u = new Uint8Array(buf);
+  if (u[0] === 0x1f && u[1] === 0x8b) {
+    const ds = new DecompressionStream("gzip");
+    return await new Response(new Blob([buf]).stream().pipeThrough(ds)).arrayBuffer();
+  }
+  return buf;
+}
+function parseMvz(buf) {
+  const u = new Uint8Array(buf);
+  const magic = new TextDecoder().decode(u.subarray(0, 8));
+  if (magic !== "MVIZ0001") throw new Error("not a market-visualizer replay file");
+  const ml = new DataView(buf).getUint32(8, true);
+  const meta = JSON.parse(new TextDecoder().decode(u.subarray(12, 12 + ml)));
+  let base = 12 + ml; base += (8 - base % 8) % 8;
+  const A = {};
+  for (const [k, a] of Object.entries(meta.arrays)) {
+    const T = TYPES[a.dtype]; const n = a.shape.reduce((x, y) => x * y, 1);
+    A[k] = new T(buf, base + a.offset, n);
+  }
+  return { meta, A };
+}
+// ---------- state ----------
+const S = { mode: "replay", meta: null, N: 0, T: 0, k: 0, playing: false, speed: 10, view: "cluster", hover: -1, sel: null, drill: -1,
+            lastStepWall: performance.now(), frames: [], live: null, liveFollow: true, optFrames: [] };
+let D = null; // replay arrays
+const METRICS = {
+  relvol: { label: "Relative vol (x baseline)", log: true, fmt: v => v.toFixed(2) + "x" },
+  vov:    { label: "Vol of vol (CV of 1m vol, 1h)", log: false, fmt: v => v.toFixed(2) },
+  iv60:   { label: "60d ATM IV", log: true, fmt: v => (v * 100).toFixed(1) + "%" },
+  ivrv:   { label: "IV60 / RV20", log: true, fmt: v => v.toFixed(2) + "x" },
+  skew:   { label: "60d skew (25d put - call IV)", log: false, fmt: v => (v * 100).toFixed(1) + " vp" },
+  corr:   { label: "Corr with group (60s, 30m HL)", log: false, fmt: v => v.toFixed(2) },
+};
+// frame accessor: returns per-stock Float32Arrays for step k
+const cache = new Map();
+function frame(k) {
+  if (S.mode === "live") return S.frames[k];
+  if (cache.has(k)) return cache.get(k);
+  const N = S.N, o = k * N, f = { price: D.price.subarray(o, o + N), tick: new Float32Array(N), relvol: new Float32Array(N), vol: new Float32Array(N), vov: new Float32Array(N), corr: new Float32Array(N) };
+  for (let i = 0; i < N; i++) {
+    f.tick[i] = dq.tick(D.tick[o + i]); f.relvol[i] = dq.relvol(D.relvol[o + i]); f.vol[i] = dq.vol(D.vol[o + i]);
+    f.vov[i] = dq.vov(D.vov[o + i]); f.corr[i] = dq.corr(D.corr[o + i]);
+  }
+  f.idx_ret = D.idx_ret[k]; f.spy = D.spy[k]; f.t = S.meta.open_ms + (k + 1) * 5000;
+  f.opt = optAt(k);
+  if (cache.size > 64) cache.delete(cache.keys().next().value);
+  cache.set(k, f); return f;
+}
+function optAt(k) { // options snapshot index at or before step k (replay)
+  const om = S.meta.options; if (!om || !D.opt_iv60) return null;
+  const minute = Math.floor(((k + 1) * 5) / 60);
+  let j = -1; for (let i = 0; i < om.minutes.length; i++) { if (om.minutes[i] + 1 <= minute) j = i; else break; }
+  if (j < 0) return { j: -1, age: NaN };
+  const N = S.N, o = j * N;
+  return { j, age: (minute - (om.minutes[j] + 1)) * 60 + (((k + 1) * 5) % 60), iv60: D.opt_iv60.subarray(o, o + N), iv30: D.opt_iv30.subarray(o, o + N),
+           skew: D.opt_skew.subarray(o, o + N), term: D.opt_term.subarray(o, o + N), ivrv: D.opt_ivrv.subarray(o, o + N) };
+}
+function metricVal(f, name, i) {
+  if (name in f && f[name] && f[name].length === S.N) return f[name][i];
+  if (f.opt && f.opt[name]) return f.opt[name][i];
+  return NaN;
+}
+// ---------- layout ----------
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+let W = 0, H = 0, DPR = 1;
+function resize() { DPR = window.devicePixelRatio || 1; W = cv.clientWidth; H = cv.clientHeight; cv.width = W * DPR; cv.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0); layoutAnchors(); S.needTargets = true; }
+window.addEventListener("resize", resize);
+let anchors = [], rad = null, ang = null, pos = null, tgt = null, trails = null, capNow = null, bigIdx = [];
+function layoutAnchors() {
+  if (!S.meta) return;
+  const G = S.meta.groups.length;
+  // groups ordered by GICS industry-group code (related groups adjacent), placed serpentine on a grid
+  const order = S.groupOrder;
+  const cols = Math.ceil(Math.sqrt(G * W / Math.max(1, H))), rows = Math.ceil(G / cols);
+  const legendH = 70, cw = W / cols, chh = (H - legendH) / rows;
+  anchors = new Array(G);
+  order.forEach((g, n) => {
+    const r = Math.floor(n / cols); let c = n % cols; if (r % 2) c = cols - 1 - c;
+    anchors[g] = { x: cw * (c + 0.5), y: chh * (r + 0.5) + 6, w: cw, h: chh };
+  });
+  S.cellR = Math.min(cw, chh) * 0.46;
+}
+function radiusFor(cap) { return Math.max(3.2, S.rScale * Math.sqrt(cap)); }
+function computeTargets(f) {
+  const N = S.N; const opt = f.opt;
+  if (S.view === "cluster") {
+    for (let i = 0; i < N; i++) {
+      const a = anchors[S.meta.group[i]]; let c = f.corr[i]; if (!isFinite(c)) c = 0;
+      const d = (0.12 + 0.88 * Math.min(1, Math.max(0, 1 - c))) * S.cellR;
+      tgt[2 * i] = a.x + Math.cos(ang[i]) * d; tgt[2 * i + 1] = a.y + Math.sin(ang[i]) * d;
+    }
+    collide(4);
+  } else {
+    const mx = S.axX, my = S.axY, pad = 60, top = 40, bot = 70;
+    for (let i = 0; i < N; i++) {
+      const vx = metricVal(f, mx, i), vy = metricVal(f, my, i);
+      if (!isFinite(vx) || !isFinite(vy)) { tgt[2 * i] = -50; tgt[2 * i + 1] = H + 50; continue; }
+      tgt[2 * i] = pad + scale(mx, vx) * (W - pad - 30 - (S.drill >= 0 ? 400 : 0));
+      tgt[2 * i + 1] = H - bot - scale(my, vy) * (H - top - bot);
+    }
+  }
+}
+function scale(name, v) { const r = S.ranges[name]; if (!r) return 0.5; const m = METRICS[name]; let t = m.log ? (Math.log(v) - Math.log(r[0])) / (Math.log(r[1]) - Math.log(r[0])) : (v - r[0]) / (r[1] - r[0]); return Math.max(0, Math.min(1, t)); }
+function collide(iter) {
+  const N = S.N, cell = 24, gx = Math.ceil(W / cell) + 1, grid = new Map();
+  for (let it = 0; it < iter; it++) {
+    grid.clear();
+    for (let i = 0; i < N; i++) { const key = Math.floor(tgt[2 * i] / cell) + gx * Math.floor(tgt[2 * i + 1] / cell); let b = grid.get(key); if (!b) grid.set(key, b = []); b.push(i); }
+    for (let i = 0; i < N; i++) {
+      const cx = Math.floor(tgt[2 * i] / cell), cy = Math.floor(tgt[2 * i + 1] / cell), ri = rad[i];
+      const span = Math.ceil((ri + 36) / cell);
+      for (let dx = -span; dx <= span; dx++) for (let dy = -span; dy <= span; dy++) {
+        const b = grid.get(cx + dx + gx * (cy + dy)); if (!b) continue;
+        for (const j of b) { if (j <= i) continue;
+          let ex = tgt[2 * j] - tgt[2 * i], ey = tgt[2 * j + 1] - tgt[2 * i + 1]; const d = Math.hypot(ex, ey) || 0.01, need = ri + rad[j] + 1.2;
+          if (d < need) { const p = (need - d) / 2 / d; ex *= p; ey *= p; tgt[2 * i] -= ex; tgt[2 * i + 1] -= ey; tgt[2 * j] += ex; tgt[2 * j + 1] += ey; } }
+      }
+    }
+  }
+}
+// ---------- drawing ----------
+function ivrvColor(x, a) { // diverging: blue cheap (<1) .. grey .. orange rich (>1)
+  if (!isFinite(x)) return null; const t = Math.max(-1, Math.min(1, Math.log(x) / Math.log(2)));
+  const c0 = [150, 160, 175], cb = [60, 140, 255], co = [255, 150, 40]; const c1 = t < 0 ? cb : co, s = Math.abs(t);
+  return "rgba(" + c0.map((v, k) => Math.round(v + (c1[k] - v) * s)).join(",") + "," + a + ")";
+}
+function draw(now) {
+  ctx.clearRect(0, 0, W, H);
+  if (!S.meta) return;
+  const f = frame(S.k); if (!f) return;
+  const N = S.N, stepDur = S.mode === "live" ? 5000 : 5000 / S.speed;
+  const fade = Math.max(0, 1 - (now - S.lastStepWall) / stepDur);
+  // ease positions
+  const e = 1 - Math.exp(-(now - (S.lastDraw || now)) / 160); S.lastDraw = now;
+  for (let i = 0; i < 2 * N; i++) pos[i] += (tgt[i] - pos[i]) * (isFinite(e) ? Math.min(1, e) : 1);
+  if (S.view === "cluster") drawClusterBg(); else drawAxes();
+  // trails
+  ctx.lineWidth = 1;
+  for (let i = 0; i < N; i++) {
+    const tr = trails[i]; if (tr.length < 2) continue; const dim = S.sel && !S.sel.has(i);
+    ctx.strokeStyle = dim ? "rgba(120,140,170,0.04)" : "rgba(150,175,210,0.16)"; ctx.beginPath(); ctx.moveTo(tr[0][0], tr[0][1]);
+    for (let j = 1; j < tr.length; j++) ctx.lineTo(tr[j][0], tr[j][1]); ctx.lineTo(pos[2 * i], pos[2 * i + 1]); ctx.stroke();
+  }
+  const ph = now / 900;
+  const opt = f.opt;
+  for (const i of S.drawOrder) {
+    const x = pos[2 * i], y = pos[2 * i + 1], r = rad[i]; if (x < -40 || y > H + 40) continue;
+    const dim = S.sel && !S.sel.has(i) ? 0.18 : 1;
+    ctx.globalAlpha = dim;
+    // base fill tinted by day return
+    const dr = f.price[i] / S.meta.prev_close[i] - 1, tt = Math.max(-1, Math.min(1, dr / 0.03));
+    ctx.fillStyle = tt >= 0 ? "rgb(" + Math.round(34 - 10 * tt) + "," + Math.round(42 + 40 * tt) + "," + Math.round(56 - 6 * tt) + ")" : "rgb(" + Math.round(34 - 50 * tt) + "," + Math.round(42 + 8 * tt) + "," + Math.round(56 + 6 * tt) + ")";
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832); ctx.fill();
+    // tick flash, brightness = |move| in sigma units, fades over the 5 s step
+    const tk = f.tick[i];
+    if (tk !== 0 && isFinite(tk) && fade > 0) {
+      const a = Math.min(1, Math.abs(tk) / 3) * fade;
+      ctx.fillStyle = tk > 0 ? "rgba(46,224,113," + a.toFixed(3) + ")" : "rgba(255,77,77," + a.toFixed(3) + ")";
+      ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832); ctx.fill();
+    }
+    // ring: thickness = relative vol, wobble = vol of vol, asymmetry = skew
+    const rv = f.relvol[i]; const w0 = isFinite(rv) ? Math.min(0.55 * r + 0.6, Math.max(0.6, Math.min(7, 1.6 * rv)) * Math.min(1.4, 0.5 + r / 14)) : 0.6;
+    const vv = f.vov[i]; const amp = isFinite(vv) ? Math.min(3.5, vv * 2.6, 0.22 * r + 0.2) : 0;
+    let sk = opt ? opt.skew[i] : NaN; const asym = isFinite(sk) ? Math.max(-0.85, Math.min(0.85, sk / 0.12)) : 0;
+    const seg = r > 10 ? 40 : 22, rot = ph * (0.6 + (i % 7) * 0.08);
+    ctx.beginPath();
+    for (let s = 0; s <= seg; s++) { const th = s / seg * 6.2832, wob = amp * Math.sin(3 * th + rot) * Math.sin(ph * 1.7 + i), wt = w0 * (1 + asym * Math.sin(th)); const ro = r + wob + wt; const px = x + Math.cos(th) * ro, py = y + Math.sin(th) * ro; s ? ctx.lineTo(px, py) : ctx.moveTo(px, py); }
+    for (let s = seg; s >= 0; s--) { const th = s / seg * 6.2832, wob = amp * Math.sin(3 * th + rot) * Math.sin(ph * 1.7 + i); const ri = Math.max(0.5, r + wob); ctx.lineTo(x + Math.cos(th) * ri, y + Math.sin(th) * ri); }
+    ctx.fillStyle = "rgba(220,228,240,0.78)"; ctx.fill();
+    // halo: IV / realised vol, diverging blue (cheap) to orange (rich)
+    if (opt) { const col = ivrvColor(opt.ivrv[i], 0.9); if (col) { ctx.strokeStyle = col; ctx.lineWidth = r > 8 ? 2 : 1.3; ctx.beginPath(); ctx.arc(x, y, r + w0 * (1 + Math.abs(asym)) + amp + 2.5, 0, 6.2832); ctx.stroke(); } }
+    if (S.sel && S.sel.has(i)) { ctx.strokeStyle = "#ffd84d"; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(x, y, r + 1, 0, 6.2832); ctx.stroke(); }
+    if (i === S.drill || i === S.hover) { ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, r + w0 + amp + 6, 0, 6.2832); ctx.stroke(); }
+  }
+  ctx.globalAlpha = 1;
+  // labels on large caps
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (const i of bigIdx) { const x = pos[2 * i], y = pos[2 * i + 1], r = rad[i]; if (y > H + 20) continue; if (S.sel && !S.sel.has(i)) continue;
+    ctx.font = "600 " + Math.max(9, Math.min(14, r * 0.55)) + "px -apple-system,Segoe UI,Roboto,sans-serif"; ctx.fillStyle = "rgba(0,0,0,.55)"; ctx.fillText(S.meta.tickers[i], x + 0.8, y + 0.8); ctx.fillStyle = "#f2f5fa"; ctx.fillText(S.meta.tickers[i], x, y); }
+  if (S.lasso && S.lasso.length > 1) { ctx.strokeStyle = "#ffd84d"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(S.lasso[0][0], S.lasso[0][1]); for (const p of S.lasso) ctx.lineTo(p[0], p[1]); ctx.closePath(); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle = "rgba(255,216,77,.05)"; ctx.fill(); }
+}
+function drawClusterBg() {
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  S.meta.groups.forEach((g, k) => { const a = anchors[k]; if (!a) return;
+    ctx.strokeStyle = "rgba(90,110,140,0.10)"; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(a.x, a.y, S.cellR, 0, 6.2832); ctx.stroke();
+    ctx.fillStyle = "rgba(90,110,140,0.35)"; ctx.beginPath(); ctx.arc(a.x, a.y, 2, 0, 6.2832); ctx.fill();
+    ctx.font = "600 11px -apple-system,Segoe UI,Roboto,sans-serif"; ctx.fillStyle = "rgba(160,175,200,0.62)";
+    ctx.fillText(g, a.x, a.y - S.cellR - 2 < 0 ? 2 : a.y - a.h / 2 + 2); });
+}
+function drawAxes() {
+  const pad = 60, top = 40, bot = 70, ww = W - pad - 30 - (S.drill >= 0 ? 400 : 0), hh = H - top - bot;
+  ctx.strokeStyle = "#2a3446"; ctx.lineWidth = 1; ctx.font = "11px ui-monospace,Menlo,Consolas,monospace"; ctx.fillStyle = "#8793a8";
+  for (const [ax, name] of [["x", S.axX], ["y", S.axY]]) {
+    const r = S.ranges[name], m = METRICS[name]; if (!r) continue;
+    for (let t = 0; t <= 1.0001; t += 0.2) {
+      const v = m.log ? Math.exp(Math.log(r[0]) + t * (Math.log(r[1]) - Math.log(r[0]))) : r[0] + t * (r[1] - r[0]);
+      if (ax === "x") { const x = pad + t * ww; ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, top + hh); ctx.stroke(); ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.fillText(m.fmt(v), x, top + hh + 6); }
+      else { const y = top + hh - t * hh; ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(pad + ww, y); ctx.stroke(); ctx.textAlign = "right"; ctx.textBaseline = "middle"; ctx.fillText(m.fmt(v), pad - 6, y); }
+    }
+  }
+  ctx.fillStyle = "#c3cbd9"; ctx.font = "600 12px -apple-system,Segoe UI,Roboto,sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "top";
+  ctx.fillText(METRICS[S.axX].label + "  \u2192", pad + ww / 2, top + hh + 24);
+  ctx.save(); ctx.translate(16, top + hh / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(METRICS[S.axY].label + "  \u2192", 0, 0); ctx.restore();
+  const f = frame(S.k); let miss = 0; for (let i = 0; i < S.N; i++) if (!isFinite(metricVal(f, S.axX, i)) || !isFinite(metricVal(f, S.axY, i))) miss++;
+  ctx.textAlign = "right"; ctx.fillStyle = "#7f8aa0"; ctx.font = "11px -apple-system,Segoe UI,sans-serif"; ctx.fillText(miss + " stocks without both values are hidden", pad + ww, 12);
+}
+// ---------- stepping ----------
+function setStep(k, fromPlay) {
+  const maxK = (S.mode === "live" ? S.frames.length : S.T) - 1; k = Math.max(0, Math.min(maxK, k));
+  const jump = Math.abs(k - S.k) > 1; S.k = k;
+  const f = frame(k); if (!f) return;
+  for (let i = 0; i < S.N; i++) capNow[i] = S.meta.shares[i] * f.price[i];
+  if (!jump) for (let i = 0; i < S.N; i++) { const tr = trails[i]; tr.push([pos[2 * i], pos[2 * i + 1]]); if (tr.length > 15) tr.shift(); }
+  else for (let i = 0; i < S.N; i++) trails[i].length = 0;
+  computeTargets(f);
+  if (jump && !fromPlay) for (let i = 0; i < 2 * S.N; i++) pos[i] = tgt[i];
+  S.lastStepWall = performance.now();
+  document.getElementById("scrub").max = maxK; document.getElementById("scrub").value = k;
+  const t = new Date(f.t);
+  document.getElementById("clock").textContent = t.toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false }) + " ET";
+  const spyr = f.spy / S.meta.spy_prev - 1, ir = f.idx_ret;
+  const cls = v => v >= 0 ? "pos" : "neg", pct = v => (v >= 0 ? "+" : "") + (v * 100).toFixed(2) + "%";
+  document.getElementById("idx").innerHTML = "SPY " + (isFinite(f.spy) ? f.spy.toFixed(2) : "--") + " <span class=" + cls(spyr) + ">" + pct(spyr) + "</span> | S&P cap-wtd <span class=" + cls(ir) + ">" + pct(ir) + "</span>";
+  const om = f.opt; let st = (S.mode === "live" ? "LIVE " + (S.live && S.live.delayed ? "(15-min delayed feed) " : "") : S.meta.day + " ") ;
+  st += om && om.j !== undefined && om.j >= 0 || (om && S.mode === "live") ? "| options age " + fmtAge(om.age) : "| options: n/a";
+  document.getElementById("status").textContent = st;
+  if (S.drill >= 0) drawDrill();
+  if (S.hover >= 0) showTip(S.hover, S.tipX, S.tipY);
+}
+function fmtAge(s) { if (!isFinite(s)) return "n/a"; if (s < 90) return Math.round(s) + "s"; if (s < 5400) return Math.round(s / 60) + "m"; if (s < 172800) return (s / 3600).toFixed(1) + "h"; return (s / 86400).toFixed(1) + "d"; }
+let acc = 0, lastT = performance.now();
+function loop(now) {
+  const dt = now - lastT; lastT = now;
+  if (S.meta && S.mode === "replay" && S.playing) { acc += dt; const per = 5000 / S.speed; if (acc >= per) { const n = Math.floor(acc / per); acc -= n * per; if (S.k >= S.T - 1) { S.playing = false; updPlay(); } else setStep(S.k + Math.min(n, 3), true); } }
+  draw(now); requestAnimationFrame(loop);
+}
+// ---------- init from meta ----------
+function initMeta(meta) {
+  S.meta = meta; S.N = meta.N; S.T = meta.T;
+  const N = S.N; rad = new Float32Array(N); ang = new Float32Array(N); pos = new Float32Array(2 * N); tgt = new Float32Array(2 * N); capNow = new Float64Array(N);
+  trails = Array.from({ length: N }, () => []);
+  const caps = meta.shares.map((s, i) => s * meta.prev_close[i]);
+  S.groupOrder = meta.groups.map((g, k) => k).sort((a, b) => (meta.group_codes ? meta.group_codes[a] - meta.group_codes[b] : 0));
+  // golden-angle positions inside each group, largest caps first
+  const byG = {}; caps.forEach((c, i) => (byG[meta.group[i]] = byG[meta.group[i]] || []).push(i));
+  for (const g in byG) byG[g].sort((a, b) => caps[b] - caps[a]).forEach((i, n) => { ang[i] = n * 2.39996 + g * 0.7; });
+  S.drawOrder = [...Array(N).keys()].sort((a, b) => caps[a] - caps[b]);
+  bigIdx = [...Array(N).keys()].sort((a, b) => caps[b] - caps[a]).slice(0, 40);
+  S.caps0 = caps;
+  resize();
+  const maxCap = Math.max(...caps.filter(isFinite));
+  S.rScale = Math.min(W, H) * 0.045 / Math.sqrt(maxCap);
+  for (let i = 0; i < N; i++) rad[i] = radiusFor(caps[i]);
+  // legend
+  document.getElementById("legend").innerHTML = "<b>Cluster view</b>: anchors are GICS industry groups. Distance from anchor = 1 \u2212 correlation with the leave-one-out cap-weighted group basket. " +
+    "<b>Area</b> = market cap. <b>Flash</b> = last 5s tick (green up, red down), brightness = move in sigma. <b>Fill tint</b> = return on day. <b>Ring</b> thickness = vol vs same-time baseline; " +
+    "<b>wobble</b> = vol of vol; thicker <b>bottom</b> = steep put skew, thicker top = call skew. <b>Halo</b>: IV60/RV20, <span style='color:#3c8cff'>blue cheap</span> to <span style='color:#ff9628'>orange rich</span>. " +
+    "Drag on empty space to lasso, Esc clears, V toggles view, Space plays, click a stock to drill down.";
+  // axis selects and stable ranges
+  const ax = document.getElementById("ax"), ay = document.getElementById("ay");
+  ax.innerHTML = ay.innerHTML = Object.entries(METRICS).map(([k, m]) => "<option value=" + k + ">" + m.label + "</option>").join("");
+  S.axX = "relvol"; S.axY = "vov"; ax.value = S.axX; ay.value = S.axY;
+}
+function computeRanges() {
+  const samp = []; const n = S.mode === "live" ? S.frames.length : S.T; for (let k = Math.min(n - 1, 360); k < n; k += Math.max(1, Math.floor(n / 40))) samp.push(k);
+  if (!samp.length) samp.push(n - 1);
+  S.ranges = {};
+  for (const name of Object.keys(METRICS)) {
+    const v = []; for (const k of samp) { const f = frame(k); if (!f) continue; for (let i = 0; i < S.N; i++) { const x = metricVal(f, name, i); if (isFinite(x) && (!METRICS[name].log || x > 0)) v.push(x); } }
+    if (v.length < 10) continue; v.sort((a, b) => a - b); let lo = v[Math.floor(v.length * 0.01)], hi = v[Math.floor(v.length * 0.99)];
+    if (lo === hi) { lo *= 0.9; hi = hi * 1.1 + 1e-6; } S.ranges[name] = [lo, hi];
+  }
+}
+// ---------- interaction ----------
+function hit(mx, my) { let best = -1, bd = 1e9; for (let i = 0; i < S.N; i++) { const d = Math.hypot(pos[2 * i] - mx, pos[2 * i + 1] - my); if (d < rad[i] + 4 && d < bd) { bd = d; best = i; } } return best; }
+cv.addEventListener("mousemove", ev => {
+  const r = cv.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
+  if (S.lasso) { S.lasso.push([x, y]); return; }
+  const i = hit(x, y); S.hover = i; S.tipX = ev.clientX; S.tipY = ev.clientY; cv.style.cursor = i >= 0 ? "pointer" : "crosshair";
+  if (i >= 0) showTip(i, ev.clientX, ev.clientY); else document.getElementById("tip").style.display = "none";
+});
+cv.addEventListener("mouseleave", () => { S.hover = -1; document.getElementById("tip").style.display = "none"; });
+cv.addEventListener("mousedown", ev => { const r = cv.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top; const i = hit(x, y);
+  if (i >= 0) { openDrill(i); return; } S.lasso = [[x, y]]; });
+window.addEventListener("mouseup", () => { if (!S.lasso) return; const L = S.lasso; S.lasso = null; if (L.length < 4) { return; }
+  const s = new Set(); for (let i = 0; i < S.N; i++) if (inPoly(pos[2 * i], pos[2 * i + 1], L)) s.add(i); S.sel = s.size ? s : null; });
+function inPoly(x, y, P) { let c = false; for (let i = 0, j = P.length - 1; i < P.length; j = i++) { const [xi, yi] = P[i], [xj, yj] = P[j]; if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c; } return c; }
+window.addEventListener("keydown", ev => { if (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT") return;
+  if (ev.key === "v" || ev.key === "V") toggleView(); else if (ev.key === " ") { ev.preventDefault(); togglePlay(); } else if (ev.key === "Escape") { S.sel = null; closeDrill(); }
+  else if (ev.key === "ArrowRight") setStep(S.k + 12); else if (ev.key === "ArrowLeft") setStep(S.k - 12); });
+function toggleView() { S.view = S.view === "cluster" ? "risk" : "cluster"; document.getElementById("view").textContent = S.view === "cluster" ? "Risk view" : "Cluster view";
+  document.getElementById("view").classList.toggle("on", S.view === "risk"); document.getElementById("axes").style.display = S.view === "risk" ? "flex" : "none";
+  document.getElementById("legend").style.display = S.view === "risk" ? "none" : "block";
+  for (const t of trails) t.length = 0; computeTargets(frame(S.k)); }
+document.getElementById("view").onclick = toggleView;
+document.getElementById("ax").onchange = e => { S.axX = e.target.value; for (const t of trails) t.length = 0; computeTargets(frame(S.k)); };
+document.getElementById("ay").onchange = e => { S.axY = e.target.value; for (const t of trails) t.length = 0; computeTargets(frame(S.k)); };
+function togglePlay() { if (S.mode !== "replay") return; S.playing = !S.playing; if (S.playing && S.k >= S.T - 1) setStep(0); updPlay(); }
+function updPlay() { const b = document.getElementById("play"); b.textContent = S.playing ? "Pause" : "Play"; b.classList.toggle("on", S.playing); }
+document.getElementById("play").onclick = togglePlay;
+document.getElementById("speed").onchange = e => { S.speed = +e.target.value; };
+document.getElementById("scrub").oninput = e => { setStep(+e.target.value); if (S.mode === "live") S.liveFollow = +e.target.value >= S.frames.length - 1; };
+const fmtCap = c => !isFinite(c) ? "--" : c >= 1e12 ? "$" + (c / 1e12).toFixed(2) + "T" : "$" + (c / 1e9).toFixed(1) + "B";
+const pctS = v => !isFinite(v) ? "--" : (v >= 0 ? "+" : "") + (v * 100).toFixed(2) + "%";
+const pctV = v => !isFinite(v) ? "--" : (v * 100).toFixed(1) + "%";
+function showTip(i, cx, cy) {
+  const f = frame(S.k), m = S.meta, o = f.opt, tip = document.getElementById("tip");
+  const dr = f.price[i] / m.prev_close[i] - 1;
+  const rows = [["Price", f.price[i].toFixed(2)], ["Day", "<span class=" + (dr >= 0 ? "pos" : "neg") + ">" + pctS(dr) + "</span>"], ["Last tick", isFinite(f.tick[i]) ? (f.tick[i] >= 0 ? "+" : "") + f.tick[i].toFixed(1) + " sigma" : "--"],
+    ["Vol (EWMA 5m)", pctV(f.vol[i])], ["Rel vol", isFinite(f.relvol[i]) ? f.relvol[i].toFixed(2) + "x" : "--"], ["Vol of vol", isFinite(f.vov[i]) ? f.vov[i].toFixed(2) : "--"],
+    ["Corr w/ group", isFinite(f.corr[i]) ? f.corr[i].toFixed(2) : "--"], ["Mkt cap", fmtCap(m.shares[i] * f.price[i])],
+    ["IV 60d", o ? pctV(o.iv60[i]) : "--"], ["IV 30d - 60d", o && isFinite(o.term[i]) ? (o.term[i] * 100).toFixed(1) + " vp" : "--"], ["Skew 60d", o && isFinite(o.skew[i]) ? (o.skew[i] * 100).toFixed(1) + " vp" : "--"],
+    ["IV60 / RV20", o && isFinite(o.ivrv[i]) ? o.ivrv[i].toFixed(2) + "x" : "--"], ["Options age", o ? fmtAge(o.age) : "--"]];
+  tip.innerHTML = "<h4>" + m.tickers[i] + " <span style='color:#7f8aa0;font-weight:400'>" + m.names[i] + "</span></h4><div style='color:#7f8aa0;margin-bottom:4px'>" + m.groups[m.group[i]] + "</div><table>" + rows.map(r => "<tr><td>" + r[0] + "</td><td>" + r[1] + "</td></tr>").join("") + "</table>";
+  tip.style.display = "block"; const tw = tip.offsetWidth, th = tip.offsetHeight;
+  tip.style.left = Math.min(window.innerWidth - tw - 8, cx + 14) + "px"; tip.style.top = Math.min(window.innerHeight - th - 8, cy + 14) + "px";
+}
+// ---------- drilldown ----------
+function openDrill(i) { S.drill = i; document.getElementById("side").classList.add("open"); drawDrill(); if (S.view === "risk") computeTargets(frame(S.k)); }
+function closeDrill() { S.drill = -1; document.getElementById("side").classList.remove("open"); if (S.view === "risk") computeTargets(frame(S.k)); }
+document.getElementById("close").onclick = closeDrill;
+function seriesFor(i) {
+  const n = S.mode === "live" ? S.frames.length : S.T, out = { price: [], corr: [], relvol: [], iv60: [], iv30: [], skew: [], ivrv: [], t: [] };
+  if (S.mode === "replay") {
+    const N = S.N; for (let k = 0; k < n; k += 6) { out.price.push(D.price[k * N + i]); out.corr.push(dq.corr(D.corr[k * N + i])); out.relvol.push(dq.relvol(D.relvol[k * N + i])); out.t.push(k); }
+    if (D.opt_iv60) { const om = S.meta.options; for (let j = 0; j < om.minutes.length; j++) { const k = (om.minutes[j] + 1) * 12 - 1; for (const nm of ["iv60", "iv30", "skew", "ivrv"]) out[nm].push([k, D["opt_" + nm][j * N + i]]); } }
+  } else {
+    for (let k = 0; k < n; k++) { const f = S.frames[k]; out.price.push(f.price[i]); out.corr.push(f.corr[i]); out.relvol.push(f.relvol[i]); out.t.push(k); if (f.opt) for (const nm of ["iv60", "iv30", "skew", "ivrv"]) out[nm].push([k, f.opt[nm][i]]); }
+  }
+  return out;
+}
+function spark(c, series, opts) {
+  const w = c.clientWidth, h = c.clientHeight; c.width = w * DPR; c.height = h * DPR; const g = c.getContext("2d"); g.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const n = S.mode === "live" ? Math.max(S.frames.length, 2) : S.T; const X = k => 4 + (w - 8) * k / (n - 1);
+  let lo = Infinity, hi = -Infinity; for (const s of series) for (const p of s.pts) if (isFinite(p[1])) { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
+  if (opts.ref !== undefined) { lo = Math.min(lo, opts.ref); hi = Math.max(hi, opts.ref); }
+  if (!isFinite(lo)) { g.fillStyle = "#7f8aa0"; g.font = "11px sans-serif"; g.fillText("no data", 8, h / 2); return; }
+  if (hi - lo < 1e-9) { hi += 1e-3; lo -= 1e-3; } const pad = (hi - lo) * 0.08; lo -= pad; hi += pad; const Y = v => h - 4 - (h - 8) * (v - lo) / (hi - lo);
+  g.strokeStyle = "#1f2838"; g.lineWidth = 1; for (let t = 0; t < 7; t++) { const x = X(t * 720); g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke(); }
+  if (opts.ref !== undefined) { g.strokeStyle = "#4a556b"; g.setLineDash([3, 3]); g.beginPath(); g.moveTo(0, Y(opts.ref)); g.lineTo(w, Y(opts.ref)); g.stroke(); g.setLineDash([]); }
+  for (const s of series) { g.strokeStyle = s.color; g.lineWidth = 1.4; g.beginPath(); let st = false; for (const p of s.pts) { if (!isFinite(p[1])) { st = false; continue; } const x = X(p[0]), y = Y(p[1]); st ? g.lineTo(x, y) : g.moveTo(x, y); st = true; } g.stroke(); }
+  g.strokeStyle = "rgba(255,216,77,.8)"; g.beginPath(); g.moveTo(X(S.k), 0); g.lineTo(X(S.k), h); g.stroke();
+  g.fillStyle = "#7f8aa0"; g.font = "10px ui-monospace,monospace"; g.textAlign = "right"; g.fillText(opts.fmt(hi - pad), w - 4, 10); g.fillText(opts.fmt(lo + pad), w - 4, h - 4);
+}
+function drawDrill() {
+  const i = S.drill; if (i < 0) return; const m = S.meta, f = frame(S.k), s = seriesFor(i), o = f.opt;
+  const dr = f.price[i] / m.prev_close[i] - 1;
+  const link = m.model_links && m.model_links[i];
+  const em = (m.earnings && m.earnings[m.tickers[i]]) || null;
+  let model = "<div class='ch'><span>Earnings model (recent quarters and NTM)</span></div><div class='model'>" + (link ? "<a href='" + link + "' target='_blank' rel='noopener'>Open " + m.tickers[i] + " 3-statement model in Google Sheets</a>" : "No saved model found for this ticker.") + "</div>";
+  const body = document.getElementById("sideBody");
+  if (body.dataset.i !== String(i)) {
+    body.dataset.i = String(i);
+    body.innerHTML = "<h3>" + m.tickers[i] + "</h3><div class='sub'>" + m.names[i] + " | " + m.groups[m.group[i]] + " | " + m.sector[i] + "</div><div id='dStats'></div>" +
+      "<div class='ch'><span>Intraday price (dashed = prev close)</span></div><canvas id='c1'></canvas>" +
+      "<div class='ch'><span>Correlation with group basket</span></div><canvas id='c2'></canvas>" +
+      "<div class='ch'><span>Relative vol (dashed = 1x baseline)</span></div><canvas id='c3'></canvas>" +
+      "<div class='ch'><span>IV <b style='color:#5aa9ff'>60d</b> / <b style='color:#b48cff'>30d</b></span></div><canvas id='c4'></canvas>" +
+      "<div class='ch'><span><b style='color:#ff9628'>IV60/RV20</b> (dashed = 1x) and <b style='color:#2ecc71'>skew</b> (vol pts, right)</span></div><canvas id='c5'></canvas>" + model +
+      (m.coverage5s ? "<div class='ch' style='margin-top:10px'><span>Coverage: " + Math.round(m.coverage5s[i] * 100) + "% of 5s buckets had a trade</span></div>" : "");
+  }
+  document.getElementById("dStats").innerHTML = "<span style='font:600 15px ui-monospace,monospace'>" + f.price[i].toFixed(2) + "</span> <span class=" + (dr >= 0 ? "pos" : "neg") + ">" + pctS(dr) + "</span> &nbsp; cap " + fmtCap(m.shares[i] * f.price[i]) +
+    " &nbsp; IV60 " + (o ? pctV(o.iv60[i]) : "--") + " &nbsp; skew " + (o && isFinite(o.skew[i]) ? (o.skew[i] * 100).toFixed(1) + "vp" : "--") + " &nbsp; IV/RV " + (o && isFinite(o.ivrv[i]) ? o.ivrv[i].toFixed(2) + "x" : "--");
+  const z = a => s.t.map((k, j) => [k, a[j]]);
+  spark(document.getElementById("c1"), [{ pts: z(s.price), color: "#e6ebf3" }], { ref: m.prev_close[i], fmt: v => v.toFixed(2) });
+  spark(document.getElementById("c2"), [{ pts: z(s.corr), color: "#5aa9ff" }], { ref: 0, fmt: v => v.toFixed(2) });
+  spark(document.getElementById("c3"), [{ pts: z(s.relvol), color: "#ffd84d" }], { ref: 1, fmt: v => v.toFixed(2) + "x" });
+  spark(document.getElementById("c4"), [{ pts: s.iv60, color: "#5aa9ff" }, { pts: s.iv30, color: "#b48cff" }], { fmt: v => (v * 100).toFixed(1) + "%" });
+  spark(document.getElementById("c5"), [{ pts: s.ivrv, color: "#ff9628" }], { ref: 1, fmt: v => v.toFixed(2) + "x" });
+  // overlay skew on c5 with its own scale
+  const c5 = document.getElementById("c5"), g = c5.getContext("2d"), w = c5.clientWidth, h = c5.clientHeight, n = S.mode === "live" ? Math.max(S.frames.length, 2) : S.T;
+  const sv = s.skew.filter(p => isFinite(p[1])); if (sv.length) { let lo = Math.min(...sv.map(p => p[1])), hi = Math.max(...sv.map(p => p[1])); if (hi - lo < 1e-4) { hi += 0.005; lo -= 0.005; }
+    g.strokeStyle = "#2ecc71"; g.lineWidth = 1.2; g.beginPath(); sv.forEach((p, j) => { const x = 4 + (w - 8) * p[0] / (n - 1), y = h - 4 - (h - 8) * (p[1] - lo) / (hi - lo); j ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke();
+    g.fillStyle = "#2ecc71"; g.font = "10px ui-monospace,monospace"; g.textAlign = "left"; g.fillText((hi * 100).toFixed(1) + "vp", 6, 10); g.fillText((lo * 100).toFixed(1) + "vp", 6, h - 4); }
+}
+// ---------- loading: replay file ----------
+async function loadReplay(src) {
+  const box = document.getElementById("loadBox"); box.textContent = "Loading " + (src.name || src) + " ...";
+  const buf = src instanceof File ? await src.arrayBuffer() : await (await fetch(src)).arrayBuffer();
+  const { meta, A } = parseMvz(await gunzipIfNeeded(buf));
+  D = A; cache.clear(); S.mode = "replay"; initMeta(meta); computeRanges();
+  document.getElementById("loader").style.display = "none"; setStep(Math.min(S.T - 1, 2400)); for (let i = 0; i < 2 * S.N; i++) pos[i] = tgt[i];
+}
+function showLoader(msg) {
+  const L = document.getElementById("loader"); L.style.display = "flex";
+  document.getElementById("loadBox").innerHTML = (msg ? "<p>" + msg + "</p>" : "") + "<p><b>Open a replay file</b> (.mvz built by scripts/s04_build_replay.py from your own data): <input type=file id=fileIn accept='.mvz,.gz'></p>" +
+    "<p><b>Or connect to a live server</b> (scripts/live_server.py): <input type=text id=wsUrl value='" + (localStorage.mvWs || "ws://localhost:8765") + "' size=26> <button id=wsGo>Connect</button></p>" +
+    "<p style='color:#7f8aa0'>Nothing leaves your machine: the replay file is read in the browser and the live server runs locally.</p>";
+  document.getElementById("fileIn").onchange = e => loadReplay(e.target.files[0]).catch(err => showLoader("Could not read file: " + err.message));
+  document.getElementById("wsGo").onclick = () => connectLive(document.getElementById("wsUrl").value);
+}
+// ---------- live mode ----------
+function connectLive(url) {
+  localStorage.mvWs = url; S.playing = false; updPlay();
+  const ws = new WebSocket(url); S.live = { ws, url };
+  document.getElementById("status").textContent = "connecting " + url;
+  ws.onmessage = ev => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === "init") { S.mode = "live"; S.frames = []; cache.clear(); S.live.delayed = !!msg.meta.delayed; initMeta(msg.meta); S.ranges = {}; document.getElementById("loader").style.display = "none";
+      for (const fr of msg.history || []) S.frames.push(decodeLive(fr)); if (S.frames.length) { computeRanges(); setStep(S.frames.length - 1); for (let i = 0; i < 2 * S.N; i++) pos[i] = tgt[i]; } }
+    else if (msg.type === "frame") { S.frames.push(decodeLive(msg)); if (S.frames.length % 12 === 1) computeRanges(); if (S.liveFollow) setStep(S.frames.length - 1, true); else document.getElementById("scrub").max = S.frames.length - 1; }
+  };
+  ws.onclose = () => { document.getElementById("status").textContent = "live connection closed (" + url + ")"; if (!S.meta || S.mode !== "live") showLoader("Live server not reachable at " + url); };
+  ws.onerror = () => {};
+}
+function decodeLive(m) {
+  const F = a => Float32Array.from(a, v => v === null ? NaN : v);
+  const f = { price: F(m.price), tick: F(m.tick), relvol: F(m.relvol), vol: F(m.vol), vov: F(m.vov), corr: F(m.corr), idx_ret: m.idx_ret, spy: m.spy === null ? NaN : m.spy, t: m.t };
+  if (m.opt) { f.opt = { age: m.opt.age, iv60: F(m.opt.iv60), iv30: F(m.opt.iv30), skew: F(m.opt.skew), term: F(m.opt.term), ivrv: F(m.opt.ivrv) }; }
+  return f;
+}
+document.getElementById("mLive").onclick = () => { document.getElementById("mLive").classList.add("on"); document.getElementById("mReplay").classList.remove("on"); connectLive(localStorage.mvWs || (location.protocol.startsWith("http") && location.hostname ? "ws://" + location.hostname + ":8765" : "ws://localhost:8765")); };
+document.getElementById("mReplay").onclick = () => { document.getElementById("mReplay").classList.add("on"); document.getElementById("mLive").classList.remove("on"); if (S.live) { S.live.ws.close(); S.live = null; } start(); };
+// ---------- start ----------
+async function start() {
+  const p = new URLSearchParams(location.search);
+  if (p.get("live")) { document.getElementById("mLive").click(); return; }
+  const src = p.get("data") || "replay.mvz";
+  try { await loadReplay(src); } catch (e) { showLoader(p.get("data") ? "Could not load " + src + ": " + e.message : ""); }
+}
+window.mv = { S, get pos() { return pos; }, setStep, openDrill, updPlay, frame };
+requestAnimationFrame(loop); start();
+</script></body></html>

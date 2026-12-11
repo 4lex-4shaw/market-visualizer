@@ -1,7 +1,7 @@
 """Baseline per stock from real Massive 1-minute bars of the 20 regular sessions before the session day.
  base_var5[i, m]  same-time-of-day per-5s variance: mean over days of the squared 1-minute log return in minute m,
                   smoothed with a centred 15-minute rolling mean, divided by 12 (1 min = 12 x 5 s).
- seed cxx/cyy/cxy 1-minute moments of stock vs leave-one-out cap-weighted industry-group basket, halved to 30 s scale.
+ seed cxx/cyy/cxy 1-minute moments of stock vs leave-one-out cap-weighted industry-group basket, scaled to the engine's CORR_K return horizon.
  rv20             20-day close-to-close realised vol (annualised) from daily bars ending the day before the session.
  prev_close       previous session close.
 Writes data/derived/baseline_<day>.npz"""
@@ -64,7 +64,9 @@ def seed_corr(r1, g, w):
     np.add.at(S, g, w[:, None] * x); np.add.at(W, g, w)
     den = (W[g] - w)[:, None]
     y = np.where(den > 0, (S[g] - w[:, None] * x) / np.where(den > 0, den, 1), 0)
-    cxx = (x * x).mean(1) / 2; cyy = (y * y).mean(1) / 2; cxy = (x * y).mean(1) / 2
+    from engine import CORR_K
+    f = CORR_K * 5 / 60.0
+    cxx = (x * x).mean(1) * f; cyy = (y * y).mean(1) * f; cxy = (x * y).mean(1) * f
     return dict(cxx=np.maximum(cxx, 1e-14), cyy=np.maximum(cyy, 1e-14), cxy=cxy)
 
 if __name__ == "__main__":

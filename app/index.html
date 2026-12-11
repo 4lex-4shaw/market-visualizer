@@ -1,5 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>market-visualizer</title>
+<link rel="icon" href="data:,">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 :root{--bg:#0b0e14;--panel:#121722;--line:#232b3a;--fg:#d7dde8;--mut:#7f8aa0;--up:#2ecc71;--dn:#ff4d4d;--acc:#5aa9ff}
@@ -96,7 +97,7 @@ const METRICS = {
   iv60:   { label: "60d ATM IV", log: true, fmt: v => (v * 100).toFixed(1) + "%" },
   ivrv:   { label: "IV60 / RV20", log: true, fmt: v => v.toFixed(2) + "x" },
   skew:   { label: "60d skew (25d put - call IV)", log: false, fmt: v => (v * 100).toFixed(1) + " vp" },
-  corr:   { label: "Corr with group (30s, 30m HL)", log: false, fmt: v => v.toFixed(2) },
+  corr:   { label: "Corr with group (60s, 30m HL)", log: false, fmt: v => v.toFixed(2) },
 };
 // frame accessor: returns per-stock Float32Arrays for step k
 const cache = new Map();
@@ -147,7 +148,7 @@ function layoutAnchors() {
   });
   S.cellR = Math.min(cw, chh) * 0.46;
 }
-function radiusFor(cap) { return Math.max(2.2, S.rScale * Math.sqrt(cap)); }
+function radiusFor(cap) { return Math.max(3.2, S.rScale * Math.sqrt(cap)); }
 function computeTargets(f) {
   const N = S.N; const opt = f.opt;
   if (S.view === "cluster") {
@@ -158,7 +159,7 @@ function computeTargets(f) {
     }
     collide(4);
   } else {
-    const mx = S.axX, my = S.axY, pad = 60, top = 40, bot = 100;
+    const mx = S.axX, my = S.axY, pad = 60, top = 40, bot = 70;
     for (let i = 0; i < N; i++) {
       const vx = metricVal(f, mx, i), vy = metricVal(f, my, i);
       if (!isFinite(vx) || !isFinite(vy)) { tgt[2 * i] = -50; tgt[2 * i + 1] = H + 50; continue; }
@@ -226,9 +227,9 @@ function draw(now) {
       ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832); ctx.fill();
     }
     // ring: thickness = relative vol, wobble = vol of vol, asymmetry = skew
-    const rv = f.relvol[i]; const w0 = isFinite(rv) ? Math.max(0.6, Math.min(7, 1.6 * rv)) * Math.min(1.4, 0.5 + r / 14) : 0.6;
-    const vv = f.vov[i]; const amp = isFinite(vv) ? Math.min(3.5, vv * 2.6) * Math.min(1, 0.35 + r / 20) : 0;
-    let sk = opt ? opt.skew[i] : NaN; const asym = isFinite(sk) ? Math.max(-0.85, Math.min(0.85, sk / 0.08)) : 0;
+    const rv = f.relvol[i]; const w0 = isFinite(rv) ? Math.min(0.55 * r + 0.6, Math.max(0.6, Math.min(7, 1.6 * rv)) * Math.min(1.4, 0.5 + r / 14)) : 0.6;
+    const vv = f.vov[i]; const amp = isFinite(vv) ? Math.min(3.5, vv * 2.6, 0.22 * r + 0.2) : 0;
+    let sk = opt ? opt.skew[i] : NaN; const asym = isFinite(sk) ? Math.max(-0.85, Math.min(0.85, sk / 0.12)) : 0;
     const seg = r > 10 ? 40 : 22, rot = ph * (0.6 + (i % 7) * 0.08);
     ctx.beginPath();
     for (let s = 0; s <= seg; s++) { const th = s / seg * 6.2832, wob = amp * Math.sin(3 * th + rot) * Math.sin(ph * 1.7 + i), wt = w0 * (1 + asym * Math.sin(th)); const ro = r + wob + wt; const px = x + Math.cos(th) * ro, py = y + Math.sin(th) * ro; s ? ctx.lineTo(px, py) : ctx.moveTo(px, py); }
@@ -255,7 +256,7 @@ function drawClusterBg() {
     ctx.fillText(g, a.x, a.y - S.cellR - 2 < 0 ? 2 : a.y - a.h / 2 + 2); });
 }
 function drawAxes() {
-  const pad = 60, top = 40, bot = 100, ww = W - pad - 30 - (S.drill >= 0 ? 400 : 0), hh = H - top - bot;
+  const pad = 60, top = 40, bot = 70, ww = W - pad - 30 - (S.drill >= 0 ? 400 : 0), hh = H - top - bot;
   ctx.strokeStyle = "#2a3446"; ctx.lineWidth = 1; ctx.font = "11px ui-monospace,Menlo,Consolas,monospace"; ctx.fillStyle = "#8793a8";
   for (const [ax, name] of [["x", S.axX], ["y", S.axY]]) {
     const r = S.ranges[name], m = METRICS[name]; if (!r) continue;
@@ -294,7 +295,7 @@ function setStep(k, fromPlay) {
   if (S.drill >= 0) drawDrill();
   if (S.hover >= 0) showTip(S.hover, S.tipX, S.tipY);
 }
-function fmtAge(s) { if (!isFinite(s)) return "n/a"; return s < 90 ? Math.round(s) + "s" : Math.round(s / 60) + "m"; }
+function fmtAge(s) { if (!isFinite(s)) return "n/a"; if (s < 90) return Math.round(s) + "s"; if (s < 5400) return Math.round(s / 60) + "m"; if (s < 172800) return (s / 3600).toFixed(1) + "h"; return (s / 86400).toFixed(1) + "d"; }
 let acc = 0, lastT = performance.now();
 function loop(now) {
   const dt = now - lastT; lastT = now;
@@ -357,6 +358,7 @@ window.addEventListener("keydown", ev => { if (ev.target.tagName === "INPUT" || 
   else if (ev.key === "ArrowRight") setStep(S.k + 12); else if (ev.key === "ArrowLeft") setStep(S.k - 12); });
 function toggleView() { S.view = S.view === "cluster" ? "risk" : "cluster"; document.getElementById("view").textContent = S.view === "cluster" ? "Risk view" : "Cluster view";
   document.getElementById("view").classList.toggle("on", S.view === "risk"); document.getElementById("axes").style.display = S.view === "risk" ? "flex" : "none";
+  document.getElementById("legend").style.display = S.view === "risk" ? "none" : "block";
   for (const t of trails) t.length = 0; computeTargets(frame(S.k)); }
 document.getElementById("view").onclick = toggleView;
 document.getElementById("ax").onchange = e => { S.axX = e.target.value; for (const t of trails) t.length = 0; computeTargets(frame(S.k)); };
@@ -423,7 +425,7 @@ function drawDrill() {
       "<div class='ch'><span>Relative vol (dashed = 1x baseline)</span></div><canvas id='c3'></canvas>" +
       "<div class='ch'><span>IV <b style='color:#5aa9ff'>60d</b> / <b style='color:#b48cff'>30d</b></span></div><canvas id='c4'></canvas>" +
       "<div class='ch'><span><b style='color:#ff9628'>IV60/RV20</b> (dashed = 1x) and <b style='color:#2ecc71'>skew</b> (vol pts, right)</span></div><canvas id='c5'></canvas>" + model +
-      "<div class='ch' style='margin-top:10px'><span>Coverage: " + Math.round((m.coverage5s ? m.coverage5s[i] : NaN) * 100) + "% of 5s buckets had a trade</span></div>";
+      (m.coverage5s ? "<div class='ch' style='margin-top:10px'><span>Coverage: " + Math.round(m.coverage5s[i] * 100) + "% of 5s buckets had a trade</span></div>" : "");
   }
   document.getElementById("dStats").innerHTML = "<span style='font:600 15px ui-monospace,monospace'>" + f.price[i].toFixed(2) + "</span> <span class=" + (dr >= 0 ? "pos" : "neg") + ">" + pctS(dr) + "</span> &nbsp; cap " + fmtCap(m.shares[i] * f.price[i]) +
     " &nbsp; IV60 " + (o ? pctV(o.iv60[i]) : "--") + " &nbsp; skew " + (o && isFinite(o.skew[i]) ? (o.skew[i] * 100).toFixed(1) + "vp" : "--") + " &nbsp; IV/RV " + (o && isFinite(o.ivrv[i]) ? o.ivrv[i].toFixed(2) + "x" : "--");
@@ -484,5 +486,6 @@ async function start() {
   const src = p.get("data") || "replay.mvz";
   try { await loadReplay(src); } catch (e) { showLoader(p.get("data") ? "Could not load " + src + ": " + e.message : ""); }
 }
+window.mv = { S, get pos() { return pos; }, setStep, openDrill, updPlay, frame };
 requestAnimationFrame(loop); start();
-<\/script></body></html>
+</script></body></html>
