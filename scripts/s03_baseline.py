@@ -27,7 +27,8 @@ def build(u, day=DAY):
         m = m[(m["mod"] >= 0) & (m["mod"] < 390) & (m.d < d0)]
         mins[t] = m
     days = sorted(set().union(*[set(m.d.unique()) for m in mins.values()]))
-    days = [d for d in days if sum((m.d == d).sum() > 300 for m in list(mins.values())[:50]) > 25][-20:]
+    probe = list(mins.values())[:50]
+    days = [d for d in days if sum((m.d == d).sum() > 300 for m in probe) > len(probe) / 2][-20:]   # full sessions only
     D = len(days); di = {d: k for k, d in enumerate(days)}
     LP = np.full((N, D, 390), np.nan)
     for i, t in enumerate(tick):

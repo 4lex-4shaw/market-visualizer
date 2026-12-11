@@ -7,9 +7,10 @@ Sources
                             "You don't have access real-time data". Before streaming, today's session so far is
                             back-filled from Massive REST 1-second aggregates so the engine and the browser start warm.
   --source massive-realtime wss://socket.massive.com/stocks (needs a real-time plan).
-  --source tiingo-iex       Tiingo IEX real-time top of book (token /workspace/.secrets/tiingo_token.txt or TIINGO_TOKEN).
-                            Real time, but IEX only (a few percent of consolidated volume): the mid price is used when
-                            IEX shows a two-sided quote, otherwise the last IEX trade. The engine is warmed with the
+  --source tiingo-iex       Tiingo IEX real-time feed (token /workspace/.secrets/tiingo_token.txt or TIINGO_TOKEN).
+                            Real time, but IEX only (a few percent of consolidated volume). Default thresholdLevel 6
+                            (last price), which Alex's Tiingo plan allows; TIINGO_THRESHOLD=5 (full top of book, mids)
+                            is refused by that plan. The engine is warmed with the
                             Massive delayed back-fill and the 15-minute gap is skipped in one step.
   --source replay           Re-streams a recorded day's 1-second bars from data/raw/sec at --speed x real time.
 Options: no real-time options source is wired, so the latest OPRA-derived snapshot in data/derived/options_<day>.npz is
@@ -222,7 +223,7 @@ async def run_tiingo(hub, broadcast):
         try:
             async with websockets.connect("wss://api.tiingo.com/iex", max_size=None, open_timeout=20) as feed:
                 await feed.send(json.dumps({"eventName": "subscribe", "authorization": tiingo_token(),
-                                            "eventData": {"thresholdLevel": 5, "tickers": list(tmap)}}))
+                                            "eventData": {"thresholdLevel": int(os.environ.get("TIINGO_THRESHOLD", "6")), "tickers": list(tmap)}}))
                 last_emit = time.time(); n = 0
                 while True:
                     try: raw = await asyncio.wait_for(feed.recv(), 1.0)
@@ -230,11 +231,14 @@ async def run_tiingo(hub, broadcast):
                     if raw:
                         m = json.loads(raw)
                         if m.get("messageType") == "A":
-                            d = m["data"]; sym = tmap.get(str(d[3]).lower())
-                            if sym:
-                                ts = int(pd.Timestamp(d[1]).value // 10**6)
+                            d = m["data"]
+                            if len(d) == 3:      # thresholdLevel 6: [timestamp, ticker, last price]
+                                sym, ts, px = tmap.get(str(d[1]).lower()), d[0], d[2]
+                            else:                # thresholdLevel 5: full top of book, use the mid when quoted
+                                sym, ts = tmap.get(str(d[3]).lower()), d[1]
                                 px = d[6] if d[0] == "Q" and d[6] else (d[9] if d[0] == "T" else None)
-                                if px: hub.on_bar(sym, ts - 1000, float(px)); n += 1
+                            if sym and px:
+                                hub.on_bar(sym, int(pd.Timestamp(ts).value // 10**6) - 1000, float(px)); n += 1
                     if time.time() - last_emit >= 5:
                         last_emit = time.time(); fr = hub.step_until(int(time.time() * 1000) // 5000 * 5000)
                         await broadcast(fr)

@@ -4,7 +4,7 @@ async def tiingo():
     tok = pathlib.Path("/workspace/.secrets/tiingo_token.txt").read_text().strip()
     try:
         async with websockets.connect("wss://api.tiingo.com/iex", open_timeout=15) as ws:
-            await ws.send(json.dumps({"eventName": "subscribe", "authorization": tok, "eventData": {"thresholdLevel": 6, "tickers": ["aapl", "msft", "nvda"]}}))
+            await ws.send(json.dumps({"eventName": "subscribe", "authorization": tok, "eventData": {"thresholdLevel": int(__import__("os").environ.get("TL", "6")), "tickers": ["aapl", "msft", "nvda"]}}))
             n = 0; first = []; t0 = time.time()
             while time.time() - t0 < 12:
                 try: m = json.loads(await asyncio.wait_for(ws.recv(), 3))
