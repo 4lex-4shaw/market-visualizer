@@ -13,6 +13,8 @@ Sources
                             is refused by that plan. The engine is warmed with the
                             Massive delayed back-fill and the 15-minute gap is skipped in one step.
   --source replay           Re-streams a recorded day's 1-second bars from data/raw/sec at --speed x real time.
+Dollar volume: volume x VWAP of each 1 s bar, summed per GICS sub-industry per 5 s frame (dvg). The Tiingo IEX
+last-price feed carries no volume, so turnover there covers only the Massive back-fill.
 Options: no real-time options source is wired, so the latest OPRA-derived snapshot in data/derived/options_<day>.npz is
 sent with its age in seconds.
 Usage: python scripts/live_server.py --source massive-delayed [--tickers AAPL,MSFT] [--port 8765]
@@ -39,6 +41,7 @@ class Hub:
         self.open_ms = int(pd.Timestamp(day + " 09:30", tz=ET).value // 10**6)
         groups = sorted(u.industry_group.unique()); gmap = {g: k for k, g in enumerate(groups)}
         self.g = u.industry_group.map(gmap).values
+        self.subs = sorted(u.sub_industry.unique()); self.sub_of = u.sub_industry.map({x: k for k, x in enumerate(self.subs)}).values
         sh = u.shares.values.astype(float)
         self.sh = np.where(np.isfinite(sh), sh, np.nan)
         self.prev = base["prev_close"]; w = self.sh * self.prev; w = np.where(np.isfinite(w), w, np.nanmedian(w))
@@ -56,23 +59,31 @@ class Hub:
                 if t not in models or f["modified"] > models[t]["modified"]: models[t] = f
         alias = {"GOOG": "GOOGL", "FOX": "FOXA", "NWS": "NWSA"}
         self.meta = dict(project="market-visualizer", kind="live", day=day, open_ms=self.open_ms, step_ms=5000, T=STEPS_PER_DAY, N=self.N,
-            tickers=self.tick, names=u.name.tolist(), sector=u.sector.tolist(), group=self.g.tolist(), groups=groups,
+            tickers=self.tick, names=u.name.tolist(), sector=u.sector.tolist(), subs=self.subs, sub=[int(x) for x in self.sub_of],
+            dv_source="Massive 1 s bars: volume x bar VWAP, summed per GICS sub-industry (Wikipedia S&P 500 table)", group=self.g.tolist(), groups=groups,
             group_codes=[int(u[u.industry_group == x].ig_code.iloc[0]) for x in groups], shares=r4(self.sh, 8), prev_close=r4(self.prev, 8),
             rv20=r4(base["rv20"]), spy_prev=float(self.spy_prev), delayed=delayed,
             model_links=[(models.get(t) or models.get(alias.get(t, "")) or {}).get("link") for t in self.tick],
             options=None if self.opt is None else dict(day=self.opt["day"], note="last OPRA-derived snapshot, not live"))
 
-    def on_bar(self, sym, s, c):
+    def on_bar(self, sym, s, c, dv=0.0):
         if sym == "SPY": self.spy.append((s, c))
         i = self.ix.get(sym)
-        if i is not None: self.bars[i].append((s, c))
+        if i is not None: self.bars[i].append((s, c, dv))
         self.latest = max(self.latest, s + 1000)
 
     def price_at(self, dq, grid):
         p = np.nan
-        for s, c in reversed(dq):
-            if s + 1000 <= grid: p = c; break
+        for b in reversed(dq):
+            if b[0] + 1000 <= grid: p = b[1]; break
         return p
+
+    def dv_in(self, dq, grid):   # dollar volume of 1 s bars that started inside the 5 s bucket ending at grid
+        tot = 0.0
+        for b in reversed(dq):
+            if b[0] < grid - 5000: break
+            if b[0] < grid: tot += b[2]
+        return tot
 
     def step_until(self, upto):
         out = []
@@ -82,10 +93,11 @@ class Hub:
             k = (grid - self.open_ms) // 5000 - 1
             res = self.eng.step(P, int(k * 5 // 60))
             pf = res["price"]
+            dv = np.array([self.dv_in(d, grid) for d in self.bars]); dvg = np.zeros(len(self.subs)); np.add.at(dvg, self.sub_of, dv)
             dayret = np.where(np.isfinite(pf / self.prev), pf / self.prev - 1, 0)
             idx = float((dayret * self.capw).sum() / self.capw.sum())
             fr = dict(type="frame", k=int(k), t=int(grid), price=r4(pf, 7), tick=r4(res["tick"], 3), relvol=r4(res["relvol"], 3), vol=r4(res["vol"], 3),
-                      vov=r4(res["vov"], 3), corr=r4(res["corr"], 3), idx_ret=idx, spy=self.price_at(self.spy, grid))
+                      vov=r4(res["vov"], 3), corr=r4(res["corr"], 3), idx_ret=idx, spy=self.price_at(self.spy, grid), dvg=r4(dvg, 6))
             if not np.isfinite(fr["spy"]): fr["spy"] = None
             if self.opt is not None:
                 fr["opt"] = dict(age=(grid - self.opt["t_ms"]) / 1000, **{k2: self.opt[k2] for k2 in ("iv60", "iv30", "skew", "term", "ivrv")})
@@ -148,7 +160,7 @@ async def run(args):
     if len(sp):
         sp["d"] = pd.to_datetime(sp.t, unit="ms"); base["spy_prev"] = float(sp[sp.d < pd.Timestamp(day)].c.iloc[-1])
     hub = Hub(u, day, base, delayed=(args.source == "massive-delayed"))
-    hub.hist_b64 = None
+    hub.hist_b64 = None; hub.hist_dvg_b64 = None
     try:
         import s07_build_history as H
         from s06_fetch_history import sessions
@@ -157,12 +169,14 @@ async def run(args):
             hp, sess = H.load_hist(prior, hub.tick); sp, _ = H.load_hist(prior, ["SPY"])
             hub.hist_b64 = base64.b64encode(hp.astype(np.float32).tobytes()).decode()
             hub.meta["hist"] = dict(sessions=sess, step_s=60, source="Massive REST 1-second aggregates, 1-minute closes")
+            for d in prior: H.build_dv(d, hub.tick + ["SPY"])
+            hub.hist_dvg_b64 = base64.b64encode(H.load_hist_dv(prior, hub.tick, hub.sub_of, len(hub.subs)).astype(np.float32).tobytes()).decode()
             print("history sessions", prior[0], "..", prior[-1], flush=True)
     except Exception as ex:
         print("no history:", repr(ex)[:200], flush=True)
     hub.meta["source"] = args.source
     print(f"universe {hub.N} stocks, baseline days {base['days'][0]}..{base['days'][-1]}, options {'from ' + hub.opt['day'] if hub.opt else 'none'}", flush=True)
-    events = sorted(((b["t"], t, b["c"]) for t, rows in sec.items() for b in rows if b["t"] >= hub.open_ms - 3600_000), key=lambda x: x[0])
+    events = sorted(((b["t"], t, b["c"], (b.get("vw") or b["c"]) * (b.get("v") or 0)) for t, rows in sec.items() for b in rows if b["t"] >= hub.open_ms - 3600_000), key=lambda x: x[0])
 
     async def broadcast(frames):
         if not frames or not hub.clients: return
@@ -176,8 +190,9 @@ async def run(args):
         hub.clients.add(ws)
         today = np.array([f["price"] for f in hub.frames], dtype=float) if hub.frames else np.zeros((0, hub.N))
         today = np.where(np.isfinite(today), today, np.nan).astype(np.float32)
+        tdv = np.array([[x if x is not None else 0 for x in f["dvg"]] for f in hub.frames], dtype=np.float32) if hub.frames else np.zeros((0, len(hub.subs)), np.float32)
         await ws.send(json.dumps(dict(type="init", meta=hub.meta, history=hub.frames[-args.history:],
-                                      hist_b64=hub.hist_b64, today_b64=base64.b64encode(today.tobytes()).decode(), today_n=int(today.shape[0]),
+                                      hist_b64=hub.hist_b64, today_b64=base64.b64encode(today.tobytes()).decode(), today_n=int(today.shape[0]), hist_dvg_b64=hub.hist_dvg_b64, today_dvg_b64=base64.b64encode(tdv.tobytes()).decode(),
                                       today_k0=int(hub.frames[0]["k"]) if hub.frames else 0), separators=(",", ":")))
         try: await ws.wait_closed()
         finally: hub.clients.discard(ws)
@@ -188,14 +203,14 @@ async def run(args):
         ei = 0
         while hub.next_grid <= hub.open_ms + STEPS_PER_DAY * 5000:
             g = hub.next_grid
-            while ei < len(events) and events[ei][0] + 1000 <= g: hub.on_bar(events[ei][1], events[ei][0], events[ei][2]); ei += 1
+            while ei < len(events) and events[ei][0] + 1000 <= g: hub.on_bar(events[ei][1], events[ei][0], events[ei][2], events[ei][3]); ei += 1
             await broadcast(hub.step_until(g)); await asyncio.sleep(5.0 / args.speed)
         return
     # back-fill today's session so far, then stream
     ei = 0
     while ei < len(events):   # interleave bars and 5 s steps so the per-stock buffers never drop unprocessed bars
         g = hub.next_grid
-        while ei < len(events) and events[ei][0] + 1000 <= g: hub.on_bar(events[ei][1], events[ei][0], events[ei][2]); ei += 1
+        while ei < len(events) and events[ei][0] + 1000 <= g: hub.on_bar(events[ei][1], events[ei][0], events[ei][2], events[ei][3]); ei += 1
         if ei >= len(events): break
         hub.step_until(g)
         if g > hub.open_ms + STEPS_PER_DAY * 5000: break
@@ -217,7 +232,7 @@ async def run(args):
                     except asyncio.TimeoutError: raw = None
                     if raw:
                         for e in json.loads(raw):
-                            if e.get("ev") == "A": hub.on_bar(e["sym"], e["s"], e["c"])
+                            if e.get("ev") == "A": hub.on_bar(e["sym"], e["s"], e["c"], (e.get("vw") or e["c"]) * (e.get("v") or 0))
                             elif e.get("ev") == "status" and e.get("status") == "error": print("feed:", e.get("message"), flush=True)
                     if time.time() - last_emit >= 5:
                         last_emit = time.time(); fr = hub.step_until(hub.latest)

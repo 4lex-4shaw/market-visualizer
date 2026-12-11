@@ -38,6 +38,8 @@ button.on{background:#25406a;border-color:#3d6db3}
 #threeLabels,#threeAxis{position:absolute;inset:0;pointer-events:none;overflow:hidden}
 .lab{position:absolute;left:0;top:0;white-space:nowrap;font:600 11.5px -apple-system,Segoe UI,Roboto,sans-serif;color:#e6ebf3;background:rgba(11,14,20,.72);border-left:3px solid #888;padding:1px 5px;border-radius:3px}
 .lab.stock{font-size:10.5px;font-weight:500}
+.lab.grp{background:rgba(11,14,20,.55);color:#aab4c6;font-weight:500;font-size:10.5px;border-left-width:2px}
+.lab.axis.vol{color:#6f8fb0}
 .lab.axis{background:none;border:none;color:#8793a8;font:11px ui-monospace,Menlo,Consolas,monospace}
 #rbBar{position:absolute;left:10px;right:10px;top:8px;display:none;align-items:center;gap:10px;z-index:4;pointer-events:none}
 #rbBar>*{pointer-events:auto}
@@ -62,8 +64,8 @@ button.on{background:#25406a;border-color:#3d6db3}
 </div>
 <div id="main"><canvas id="cv"></canvas>
  <div id="three"><div id="threeAxis"></div><div id="threeLabels"></div></div>
- <div id="rbBar"><div id="crumb"></div><span id="winBtns" class="tabs"><button data-d="7" class="on">7d</button><button data-d="14">14d</button><button data-d="21">21d</button><button data-d="28">28d</button></span>
-  <button id="rbAxis" title="focus = last hour expanded at 5 s; linear = uniform trading time">Time: focus</button><button id="rbReset" title="I">Reset isometric</button></div>
+ <div id="rbBar"><div id="crumb"></div><span id="winBtns" class="tabs"><button data-d="1">1d</button><button data-d="7" class="on">7d</button><button data-d="14">14d</button><button data-d="21">21d</button><button data-d="28">28d</button></span>
+  <button id="rbAxis" title="focus = last hour expanded at 5 s; linear = uniform trading time">Time: focus</button><button id="rbStocks" title="S: inside a sector, show sub-industry index ribbons or every stock grouped by sub-industry">Show: sub-industries</button><button id="rbReset" title="I">Reset isometric</button></div>
  <div id="rbInfo"></div>
  <div id="legend"></div>
 </div>
@@ -497,7 +499,7 @@ function connectLive(url) {
     if (msg.type === "init") { S.mode = "live"; S.frames = []; cache.clear(); S.live.delayed = !!msg.meta.delayed; initMeta(msg.meta); S.ranges = {}; document.getElementById("loader").style.display = "none"; setView(S.view);
       for (const fr of msg.history || []) S.frames.push(decodeLive(fr));
       { const hook = () => mvHooks.liveInit(msg); window.mvHooks = window.mvHooks || {}; if (mvHooks.liveInit) hook(); else mvHooks.pending = hook; } if (S.frames.length) { computeRanges(); setStep(S.frames.length - 1); for (let i = 0; i < 2 * S.N; i++) pos[i] = tgt[i]; } }
-    else if (msg.type === "frame") { S.frames.push(decodeLive(msg)); if (window.mvHooks && mvHooks.liveFrame) mvHooks.liveFrame(msg.price); if (S.frames.length % 12 === 1) computeRanges(); if (S.liveFollow) setStep(S.frames.length - 1, true); else document.getElementById("scrub").max = S.frames.length - 1; }
+    else if (msg.type === "frame") { S.frames.push(decodeLive(msg)); if (window.mvHooks && mvHooks.liveFrame) mvHooks.liveFrame(msg.price, msg.dvg); if (S.frames.length % 12 === 1) computeRanges(); if (S.liveFollow) setStep(S.frames.length - 1, true); else document.getElementById("scrub").max = S.frames.length - 1; }
   };
   ws.onclose = () => { document.getElementById("status").textContent = "live connection closed (" + url + ")"; if (!S.meta || S.mode !== "live") showLoader("Live server not reachable at " + url); };
   ws.onerror = () => {};

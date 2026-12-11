@@ -1,8 +1,9 @@
 # market-visualizer
 
 A new way to watch intraday moves across the S&P 500 at 5-second frequency. The main view (Ribbons 3D) draws the 11
-GICS sectors as side-by-side ribbons in an isometric 3D chart, each ribbon as wide as the sector's market cap, scrolling
-left one 5 s step at a time over a trailing 7, 14, 21 or 28 trading-day window. Click a sector to see its stocks the same way.
+GICS sectors as side-by-side ribbons in an isometric 3D chart, each ribbon as wide as the sector's market cap and indexed
+to 100 at the start of a 1d, 7d, 14d, 21d or 28d window, with the sector's turnover drawn underneath and a volume profile
+at the right end. Click a sector for its GICS sub-industries, and a sub-industry for its stocks.
 Two secondary views (Cluster and Risk) place every stock as a circle near the anchor of its GICS industry group and encode
 market cap, the last tick, volatility, vol of vol, implied vol, skew and the implied-to-realised vol ratio.
 
@@ -10,7 +11,9 @@ The same metric engine runs on a recorded session (Replay) or on a stream of 1-s
 
 ![ribbons 3D, sectors](docs/ribbons_top.png)
 
-![ribbons 3D, Information Technology with the AAPL drilldown](docs/ribbons_sector.png)
+![ribbons 3D, Information Technology sub-industries](docs/ribbons_sector.png)
+
+![ribbons 3D, Information Technology stocks grouped by sub-industry](docs/ribbons_grouped.png)
 
 ![cluster view](docs/cluster.png)
 
@@ -26,28 +29,50 @@ The same metric engine runs on a recorded session (Replay) or on a stream of 1-s
 - **Top level**: 11 ribbons, one per GICS sector, cap-weighted and chain-linked (weights = shares x previous price, so a
   5 s return is the cap-weighted mean of its stocks' 5 s returns). Lane width is linear in sector market cap with a floor
   of 4.5% of the depth, so Real Estate and Materials stay visible. The largest sector sits at the back.
-- **Sector level**: click a ribbon, or zoom past 2.6x while hovering it, to show that sector's stocks. Lane width there is
-  proportional to the square root of market cap with a 1.2% floor, because linear widths would leave most of a sector's
-  76 lanes under a pixel wide. The breadcrumb, Esc or Backspace goes back up.
-- **Height**: cumulative return since the first point of the window. Ribbon tops tint toward green or red with the size
-  of the move. The head box at each ribbon's leading edge flashes on every 5 s tick.
-- **Windows**: 7d / 14d / 21d / 28d buttons. A window is that many trading sessions of 5 s steps (4,680 per full session).
+- **Sector level**: click a sector ribbon (or zoom past 2.6x while hovering it) to see one ribbon per GICS sub-industry,
+  each a cap-weighted index of its stocks built the same way. The Show button (key S) switches to every stock in the
+  sector, grouped by sub-industry: each group's stocks are adjacent, groups are separated by a gap, and the group name
+  sits at the left end of the group. Sub-industries come from the "GICS Sub-Industry" column of the Wikipedia S&P 500
+  constituents table (data/universe.csv, built by s01_universe.py); 128 sub-industries cover the 503 stocks.
+- **Sub-industry level**: click a sub-industry ribbon for its stocks. The breadcrumb, Esc or Backspace goes back one level.
+  Sub-industry and stock lane widths are proportional to the square root of market cap (floors 2.5% and 1.2%), because
+  linear widths would leave small lanes under a pixel wide.
+- **Height**: every ribbon (sector, sub-industry and stock) is indexed to 100 at the first point of the window; the axis on
+  the back wall shows index levels. Ribbons are flat strips in the lane colour with no fills or walls underneath. The head
+  box at each ribbon's leading edge flashes green or red on every 5 s tick, and its label follows it.
+- **Turnover track**: under each sector ribbon (or each sub-industry ribbon or stock group when drilled in), bars along the
+  time axis show dollar volume divided by the group's market cap at that moment, as % of cap per hour, so bars of different
+  lengths are comparable. Bars are at least 1 minute long. The bar scale is the 98th percentile of the bars in view
+  (stated on the floor at the front left); the opening and closing auction minutes exceed it and are clipped.
+- **Volume profile**: at the right end of each group's ribbon, a horizontal histogram of the same turnover summed over the
+  window by the group's index level (24 bins over the visible index range). Bar length is relative to the largest bin in view.
+  The hover tooltip gives the window's total turnover as % of the group's cap.
+- **Dollar volume**: volume x VWAP of each Massive 1-second bar, summed per 5 s bucket and per sub-industry; sector turnover is
+  the sum over its sub-industries. Odd lots are included because Massive aggregates include them.
+- **Windows**: 1d / 7d / 14d / 21d / 28d. 1d is the viewed session at every 5 s close, indexed to 100 at the prior close; it
+  widens as the session runs rather than scrolling. The other windows are that many trading sessions of 5 s steps (4,680
+  per full session) and scroll.
 - **FIFO**: on every 5 s tick the newest point enters at the right edge and the oldest leaves the left edge; between ticks
   the whole chart slides one step left so the motion is continuous. In Replay the tick rate follows the playback speed.
 - **Time axis**: Time: focus (default) gives the last hour 22% of the width so 5 s moves are visible next to four weeks
   of history; Time: linear spaces all trading time evenly. Overnight gaps are removed in both.
-- **Click a stock** (sector level) to open the same drilldown panel as the other views: intraday price, correlation,
+- **Labels** are re-projected from their 3D anchors (the head box for lanes, the left end for groups, the axes for axis text)
+  on every rendered frame, so they stay attached through orbit, pan, zoom, damping and the drill animation. A label tries
+  several offsets around its anchor to avoid others; labels behind the camera or off screen are hidden.
+- **Click a stock** to open the same drilldown panel as the other views: intraday price, correlation,
   relative vol, 60d and 30d IV, IV/RV, skew and the link to its 3-statement model in Google Sheets.
 
 **Decimation** (what is drawn, and why). The browser holds 1-minute closes for the 28 prior sessions (built from Massive
 1-second bars) and every 5 s close for the current session. A 28-day window at 5 s would be 131,040 points per ribbon and
 about 10 million vertices at sector level, so the view draws:
 - the last hour (720 steps) at full 5 s resolution;
-- older data as the close of fixed buckets: 5 minutes (7d), 10 minutes (14d), 15 minutes (21d), 20 minutes (28d).
+- older data as the close of fixed buckets: 5 minutes (7d), 10 minutes (14d), 15 minutes (21d), 20 minutes (28d);
+- 1d: no decimation, every 5 s close of the session (up to 4,681 points per ribbon).
 Buckets are aligned to absolute trading time, so a point does not change value as the window scrolls; one bucket drops off
 the left edge each time a whole bucket of new steps has arrived. Every drawn point is a real close at that timestamp (no
 averaging or smoothing), so drawn highs and lows inside a bucket can be missed. The info line at the bottom left states
-the bucket size in use. About 1,260 points per ribbon are drawn in every window.
+the bucket size in use. About 1,260 points per ribbon are drawn in the 7d to 28d windows. Turnover is never decimated: each bar sums every
+underlying row it covers.
 
 **Cluster view** (key 2)
 - **Anchors**: the 25 GICS industry groups, ordered by GICS code so related groups sit next to each other.
@@ -116,8 +141,8 @@ No vendor data, replay files or keys are in this repository. You build replay fi
     python scripts/s05_options.py 2026-12-09
     # 28 prior sessions of 1 s bars for the Ribbons 3D history (about 17 minutes and 1.1 GB for 30 sessions x 504 tickers)
     python scripts/s06_fetch_history.py 2026-10-29 2026-12-10   # cache: data/raw/sec_hist/<day>/sec/<ticker>.json.gz
-    python scripts/s07_build_history.py 2026-10-29 2026-12-10   # 5 s close grids: data/derived/hist5s/<day>.npz (about 3.4 MB/day)
-    python scripts/s04_build_replay.py 2026-12-09   # writes output/replay_<day>.mvz (adds 1-minute closes for the 28 prior sessions)
+    python scripts/s07_build_history.py 2026-10-29 2026-12-10   # 5 s close and dollar-volume grids: data/derived/hist5s/<day>.npz and <day>_dv.npz
+    python scripts/s04_build_replay.py 2026-12-09   # writes output/replay_<day>.mvz (adds 1-minute closes and per-sub-industry dollar volume for the 28 prior sessions, 5 s dollar volume for the day)
 
 docs/ holds a copy of app/index.html, app/ribbons.js and app/vendor/ (three.js r170, MIT) for GitHub Pages; copy them after edits.
 
@@ -150,6 +175,9 @@ file or connect it to a live server running on your own machine (ws://localhost:
     python scripts/check_ribbons.py --live ws://127.0.0.1:8765
 
 ## Known limitations
+
+- The Tiingo IEX source sends last prices only, so turnover in that mode covers only the Massive back-fill of the session.
+- Group market cap for turnover uses SEC cover shares times the live price, so buybacks and issuance since the filing are not reflected.
 
 - Massive 1-second bars are trade-based; thinly traded names print in well under half of the 5 s buckets, so their
   5 s returns are lumpy and their short-horizon correlation is biased low.

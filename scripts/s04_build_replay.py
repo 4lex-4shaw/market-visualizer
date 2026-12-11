@@ -95,6 +95,7 @@ def main():
     model_links = [(models.get(t) or models.get(alias.get(t, "")) or models.get(t.replace(".", "-")) or {}).get("link") for t in u.ticker]
     # trailing history for the 3D ribbon view: 1-minute closes of the HIST_DAYS sessions before DAY
     hist_meta = None
+    subs = sorted(u.sub_industry.unique()); smap = {x: k for k, x in enumerate(subs)}; sub_of = u.sub_industry.map(smap).values
     try:
         import s07_build_history as H
         from s06_fetch_history import sessions
@@ -105,10 +106,14 @@ def main():
             arrays["hist_price"] = hp.astype(np.float32)
             sp, _ = H.load_hist(prior, ["SPY"]); arrays["hist_spy"] = sp[:, 0].astype(np.float32)
             hist_meta = dict(sessions=sess, step_s=60, source="Massive REST 1-second aggregates, 1-minute closes (last trade in each minute)")
+        H.build_dv(DAY, u.ticker.tolist() + ["SPY"])
+        arrays["dvg"] = H.dv_by_sub(DAY, u.ticker.tolist(), sub_of, len(subs), 1)[:T]
+        if prior: arrays["hist_dvg"] = H.load_hist_dv(prior, u.ticker.tolist(), sub_of, len(subs))
     except Exception as ex:
         print("no history:", ex)
     meta = dict(project="market-visualizer", hist=hist_meta, model_links=model_links, kind="replay", day=DAY, open_ms=open_ms, step_ms=5000, T=T, N=N,
-                tickers=u.ticker.tolist(), names=u.name.tolist(), sector=u.sector.tolist(), group=g.tolist(), groups=groups, group_codes=[int(u[u.industry_group == x].ig_code.iloc[0]) for x in groups],
+                tickers=u.ticker.tolist(), names=u.name.tolist(), sector=u.sector.tolist(),
+                subs=subs, sub=[int(x) for x in sub_of], dv_source="Massive 1 s bars: volume x bar VWAP, summed per GICS sub-industry (Wikipedia S&P 500 table)", group=g.tolist(), groups=groups, group_codes=[int(u[u.industry_group == x].ig_code.iloc[0]) for x in groups],
                 shares=[float(x) for x in sh], prev_close=[float(x) for x in b["prev_close"]], rv20=[float(x) for x in b["rv20"]],
                 coverage5s=[round(float(x), 3) for x in cov], spy_prev=spy_prev_c, missing=missing, options=opt_meta,
                 baseline_days=b["days"].tolist(), source="Massive REST 1-second aggregates (trade-based); baseline Massive 1-minute bars")
