@@ -67,7 +67,7 @@ button.on{background:#25406a;border-color:#3d6db3}
 </div>
 <div id="main"><canvas id="cv"></canvas>
  <div id="three"><div id="threeAxis"></div><div id="threeLabels"></div></div>
- <div id="rbBar"><div id="crumb"></div><span id="winBtns" class="tabs"><button data-d="1">1d</button><button data-d="7" class="on">7d</button><button data-d="14">14d</button><button data-d="21">21d</button><button data-d="28">28d</button></span>
+ <div id="rbBar"><div id="crumb"></div><span id="winBtns" class="tabs"><button data-d="1">1d</button><button data-d="7" class="on">7d</button><button data-d="14">14d</button><button data-d="21">21d</button><button data-d="28">28d</button></span><span id="modeBtns" class="tabs" title="Price: indexed to 100 at the window start. Std devs: move since the window start in units of the series' own 1-minute volatility over the window, scaled by sqrt(elapsed minutes)."><button data-m="price" class="on">Price</button><button data-m="sigma">Std devs</button></span>
   <button id="rbAxis" title="focus = last hour expanded at 5 s; linear = uniform trading time">Time: focus</button><button id="rbStocks" title="S: inside a sector, show sub-industry index ribbons or every stock grouped by sub-industry">Show: sub-industries</button><button id="rbReset" title="I">Reset isometric</button></div>
  <div id="rbInfo"></div>
  <div id="legend"></div>

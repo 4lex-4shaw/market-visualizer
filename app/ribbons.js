@@ -7,13 +7,13 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 const SECTOR_COLORS = { "Information Technology": "#4f8ff7", "Financials": "#36c26b", "Health Care": "#e05a8a", "Consumer Discretionary": "#f2a03d",
   "Communication Services": "#a874f0", "Industrials": "#8fa6bf", "Consumer Staples": "#d9cb4c", "Energy": "#e8653f", "Utilities": "#3cc7c7",
   "Real Estate": "#c28c5c", "Materials": "#86c653" };
-const L = 120, DZ = 72, HY = 24, VH = 7, Y0 = VH + 3, STEPS_DAY = 4680, RECENT = 720, FOCUS_SHARE = 0.22;
+const L = 120, DZ = 72, HY = 24, VH = 7, Y0 = VH + 3, STEPS_DAY = 4680, RECENT = 720, FOCUS_SHARE = 0.11, GAP = 6, XW = 1.8, CTICK_H = 2.2;   // last hour at 5 s gets 11% of the width (was 22%); GAP = physical split at the cutoff
 const hotColor = new THREE.Color();
 const NEWS_COLOR = [1.0, 0.82, 0.3];
 const BUCKET = { 1: 1, 7: 60, 14: 120, 21: 180, 28: 240 };   // drawn bar size in 5 s steps: 5 s, 5, 10, 15, 20 minutes
-const PROF_X = L + 2.5, PROF_LEN = 14, NBINS = 24;
+const PROF_X = L + 14, PROF_LEN = 14, NBINS = 24;
 
-const RB = { ready: false, active: false, days: 7, focus: true, level: "top", sector: -1, sub: -1, showStocks: false, lanes: [], owners: [], anim: null, hover: -1,
+const RB = { ready: false, active: false, days: 7, mode: "price", focus: true, level: "top", sector: -1, sub: -1, showStocks: false, lanes: [], owners: [], anim: null, hover: -1,
   N: 0, H: 0, k: -1, live: false, lastTickWall: performance.now(), yScale: 1, yTarget: 1, yLo: 0, yLoT: 0, sel: null };
 window.RB = RB;
 
@@ -48,9 +48,10 @@ const seamGeo = new THREE.BufferGeometry(); const seam = new THREE.LineSegments(
 const topGeo = new THREE.BufferGeometry(), lineGeo = new THREE.BufferGeometry(), volGeo = new THREE.BufferGeometry(), profGeo = new THREE.BufferGeometry(), newsGeo = new THREE.BufferGeometry();
 const topMesh = new THREE.Mesh(topGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.55, depthWrite: false }));
 const lineMesh = new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({ vertexColors: true }));
-const volMesh = new THREE.Mesh(volGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.85 }));
+const volMesh = new THREE.Mesh(volGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.55, depthWrite: false }));
 const profMesh = new THREE.Mesh(profGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.8 }));
-const newsMesh = new THREE.Mesh(newsGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.95 }));
+const cutGeo = new THREE.BufferGeometry(); const cutMesh = new THREE.Mesh(cutGeo, new THREE.MeshBasicMaterial({ color: 0xffd84d, transparent: true, opacity: 0.85, depthWrite: false })); cutMesh.frustumCulled = false; content.add(cutMesh);
+const newsMesh = new THREE.Mesh(newsGeo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, opacity: 0.6, depthWrite: false }));
 content.add(topMesh, lineMesh, volMesh, newsMesh); world.add(profMesh);
 RB.geo = { topGeo, lineGeo, volGeo, profGeo, newsGeo }; RB.scene = scene;
 for (const o of [topMesh, lineMesh, volMesh, newsMesh, profMesh, gridLines, seam]) o.frustumCulled = false;
@@ -159,17 +160,27 @@ function selectPoints() {
   const tauNow = tauOf(nowP), one = RB.days === 1;
   // 1d: the viewed session from the prior close to now, every 5 s point; otherwise a trailing window of whole sessions
   const W = one ? Math.max(12, tauNow - RB.histSteps) : RB.days * STEPS_DAY, tauStart = tauNow - W, focus = RB.focus && W > 2 * RECENT, tauR = focus ? tauNow - RECENT : tauStart, B = BUCKET[RB.days];
+  // cutoff: the last decimated bucket that ends at or before one hour ago, so every point after the split is a full 5 s close
+  // the cutoff exists whenever the window reaches back more than an hour, whatever the time-axis mode; B = 1 for 1d, so there it is exactly one hour ago
+  const tauHour = tauNow - RECENT, tauCut = Math.floor(tauHour / B) * B;
+  const split = tauCut - tauStart >= 12 && tauNow - tauCut >= 60;
   const idx = [];
   if (one) { for (let p = Math.max(0, Math.min(RB.H - 1, nowP - 1)); p <= nowP; p++) idx.push(p); }
   else { let p0 = lastIdx(tauStart, nowP); p0 = p0 < 0 ? 0 : (tauOf(p0) < tauStart ? p0 + 1 : p0); idx.push(p0);
-    for (let e = Math.floor(tauStart / B) * B + B; e <= tauR; e += B) { const p = lastIdx(e, nowP); if (p > idx[idx.length - 1]) idx.push(p); }
-    const pr = lastIdx(tauR, nowP) + 1; for (let p = Math.max(pr, idx[idx.length - 1] + 1); p <= nowP; p++) idx.push(p); }
+    const lim = split ? tauCut : tauR;
+    for (let e = Math.floor(tauStart / B) * B + B; e <= lim; e += B) { const p = lastIdx(e, nowP); if (p > idx[idx.length - 1]) idx.push(p); }
+    const pr = lastIdx(lim, nowP) + 1; for (let p = Math.max(pr, idx[idx.length - 1] + 1); p <= nowP; p++) idx.push(p); }
   selN = idx.length; selIdx = Int32Array.from(idx); selX = new Float32Array(selN);
-  const xs = t => { t = Math.max(t, tauStart); return focus ? (t <= tauR ? L * (1 - FOCUS_SHARE) * (t - tauStart) / (W - RECENT) : L * (1 - FOCUS_SHARE) + L * FOCUS_SHARE * (t - tauR) / RECENT) : L * (t - tauStart) / W; };
+  // split layout: history on the left, a physical gap, then the compact last part on the right (it starts at the cutoff and ends at the newest point)
+  // focus: the last part gets 11% of the width; linear: it keeps its share of trading time, minus the gap
+  const spanR = Math.max(1, tauNow - tauCut), LH = focus ? L * FOCUS_SHARE : (L - GAP) * spanR / W, xA = L - LH - GAP;
+  const xs = t => { t = Math.max(t, tauStart);
+    if (split) return t <= tauCut ? xA * (t - tauStart) / Math.max(1, tauCut - tauStart) : xA + GAP + LH * (t - tauCut) / spanR;
+    return focus ? (t <= tauR ? L * (1 - FOCUS_SHARE) * (t - tauStart) / (W - RECENT) : L * (1 - FOCUS_SHARE) + L * FOCUS_SHARE * (t - tauR) / RECENT) : L * (t - tauStart) / W; };
   for (let n = 0; n < selN; n++) selX[n] = xs(tauOf(idx[n]));
-  RB.xs = xs; RB.focusOn = focus; RB.W = W;
+  RB.xs = xs; RB.focusOn = focus; RB.W = W; RB.splitOn = split; RB.tauCut = split ? tauCut : null; RB.gapX = split ? [xA, xA + GAP] : null;
   RB.tauNow = tauNow; RB.tauStart = tauStart; RB.tauR = tauR; RB.nowP = nowP;
-  RB.dxStep = one ? 0 : focus ? L * FOCUS_SHARE / RECENT : L / W;
+  RB.dxStep = one || split ? 0 : focus ? L * FOCUS_SHARE / RECENT : L / W;
   return true;
 }
 function laneValues(it, out) {   // value / value at the window start (1 = index 100)
@@ -177,28 +188,56 @@ function laneValues(it, out) {   // value / value at the window start (1 = index
   for (let n = 0; n < selN; n++) { const p = selIdx[n]; let v = S ? S[p] : rowAt(p)[it.i]; if (!isFinite(v)) v = last; out[n] = v; if (isFinite(v)) last = v; }
   let base = NaN; for (let n = 0; n < selN; n++) if (isFinite(out[n])) { base = out[n]; break; }
   for (let n = 0; n < selN; n++) out[n] = isFinite(out[n]) && base > 0 ? out[n] / base : NaN;
+  it.ratio = Float32Array.from(out.subarray(0, selN));
+  const sg = sigmaOf(it); it.sigma = sg;
+  if (RB.mode === "sigma") {
+    for (let n = 0; n < selN; n++) { const el = (tauOf(selIdx[n]) - tauOf(selIdx[0])) / 12; out[n] = isFinite(out[n]) && out[n] > 0 && sg > 0 ? (el > 0 ? Math.log(out[n]) / (sg * Math.sqrt(el)) : 0) : NaN; } }
 }
+// Std-dev mode. sigma = sample standard deviation (n - 1) of the series' 1-minute log returns over the selected window, sampled at every
+// 1-minute boundary inside the window (history is stored at 1-minute closes, today is sampled every 12th 5 s point), so the mix of 5 s and
+// decimated drawing never enters it. Plotted value at t = ln(P_t / P_start) / (sigma * sqrt(elapsed 1-minute intervals)).
+function priceOf(it, p) { const S = seriesOf(it); return S ? S[p] : pxAt(p, it.i); }
+function sigmaOf(it) {
+  const t0 = tauOf(selIdx[0]), t1 = tauOf(selIdx[selN - 1]), hi = selIdx[selN - 1];
+  let prev = NaN, sum = 0, sq = 0, n = 0, last = NaN;
+  for (let m = Math.ceil(t0 / 12) * 12; m <= t1; m += 12) {
+    const p = lastIdx(m, hi); if (p < 0) continue; let v = priceOf(it, p);
+    if (!isFinite(v) || v <= 0) v = last; if (!isFinite(v) || v <= 0) continue; last = v;
+    if (isFinite(prev)) { const r = Math.log(v / prev); sum += r; sq += r * r; n++; }
+    prev = v; }
+  if (n < 3) return NaN; const mean = sum / n; return Math.sqrt(Math.max(0, (sq - n * mean * mean) / (n - 1)));
+}
+function sigmaNow(it) { return it.ratio && it.sigma > 0 ? (it.ratio[selN - 1] > 0 ? Math.log(it.ratio[selN - 1]) / (it.sigma * Math.sqrt(Math.max(1e-9, (tauOf(selIdx[selN - 1]) - tauOf(selIdx[0])) / 12))) : NaN) : NaN; }
+// sigma mode: an indexed price-ratio level of an owner maps to ln(level) / (sigma * sqrt(elapsed minutes to the newest point)),
+// i.e. the level expressed in the same window-start-to-now sigma units as the lane's latest point.
+function sigmaLevel(o, yl) { const it = o.lanes[0]; if (!it || !(it.sigma > 0) || !(yl > 0)) return NaN; const el = (tauOf(selIdx[selN - 1]) - tauOf(selIdx[0])) / 12; return el > 0 ? Math.log(yl) / (it.sigma * Math.sqrt(el)) : NaN; }
+function sigmaAt(it, k) { if (!(it.ratio && it.sigma > 0) || k < 0) return NaN; const r = it.ratio[k]; if (!(r > 0)) return NaN; const el = (tauOf(selIdx[k]) - tauOf(selIdx[0])) / 12; return el > 0 ? Math.log(r) / (it.sigma * Math.sqrt(el)) : 0; }
 // turnover: bars of at least one minute along the time axis, and the volume profile by indexed price level
 function computeTurnover() {
-  let lo = Infinity, hi = -Infinity; for (const v of vals) for (let n = 0; n < selN; n++) { const x = v[n]; if (isFinite(x)) { if (x < lo) lo = x; if (x > hi) hi = x; } }
+  const ext = src => { let a = Infinity, b = -Infinity; for (const v of src) for (let n = 0; n < selN; n++) { const x = v[n]; if (isFinite(x)) { if (x < a) a = x; if (x > b) b = x; } } return [a, b]; };
+  let [lo, hi] = ext(RB.lanes.map(it => it.ratio));   // indexed price-ratio range, used for the volume profile bins in both modes
   if (!isFinite(lo)) { lo = 0.99; hi = 1.01; } if (hi - lo < 0.002) { const m = (hi + lo) / 2; lo = m - 0.001; hi = m + 0.001; }
-  RB.vLo = lo; RB.vHi = hi;
+  RB.rLo = lo; RB.rHi = hi;
+  if (RB.mode === "sigma") {   // axis range from the plotted sigma values
+    let [a2, b2] = ext(vals);
+    if (!isFinite(a2)) { a2 = -1; b2 = 1; } if (b2 - a2 < 0.2) { const m = (a2 + b2) / 2; a2 = m - 0.1; b2 = m + 0.1; } RB.vLo = a2; RB.vHi = b2; } else { RB.vLo = lo; RB.vHi = hi; }
   const p0 = selIdx[0], tau0 = tauOf(p0), ntau = RB.newsTau; let maxBin = 0, maxCnt = 0;
   for (const o of RB.owners) {
     const stock = o.kind === "stock", i = o.ref, sh = stock ? RB.shares[i] : 0, S = stock ? null : seriesOf(o), T = stock ? null : tovOf(o);
     let base = NaN; if (stock) { for (let n = 0; n < selN; n++) { const v = pxAt(selIdx[n], i); if (isFinite(v) && v > 0) { base = v; break; } } } else base = S[p0] || S[p0 + 1];
     o.bars = []; o.bins = new Float32Array(NBINS); o.total = 0; o.cnt = 0;
     const list = o.news || []; let ptr = 0; while (ptr < list.length && ntau[list[ptr]] <= tau0) ptr++;
-    let acc = 0, span = 0, x0 = selX[0], lastPx = base;
+    let acc = 0, span = 0, x0 = selX[0], lastPx = base, tauB0 = tauOf(selIdx[0]);
     for (let n = 1; n < selN; n++) {
       for (let p = selIdx[n - 1] + 1; p <= selIdx[n]; p++) { let t, lvl;
         if (stock) { const pr = pxAt(p, i); if (isFinite(pr) && pr > 0) lastPx = pr; t = lastPx > 0 && sh > 0 ? dvOfStock(p, i) / (sh * lastPx) : 0; lvl = lastPx / base; }
         else { t = T[p]; lvl = S[p] / base; }
         acc += t; o.total += t; const bi = Math.floor((lvl - lo) / (hi - lo) * NBINS); o.bins[Math.max(0, Math.min(NBINS - 1, bi))] += t; }
       span += tauOf(selIdx[n]) - tauOf(selIdx[n - 1]);
-      if (span >= 12 || n === selN - 1) { const tB = tauOf(selIdx[n]), s0 = ptr; while (ptr < list.length && ntau[list[ptr]] <= tB) ptr++;
+      const atCut = RB.splitOn && tauOf(selIdx[n]) <= RB.tauCut && n + 1 < selN && tauOf(selIdx[n + 1]) > RB.tauCut;
+      if (span >= 12 || n === selN - 1 || atCut) { const tB = tauOf(selIdx[n]), s0 = ptr; while (ptr < list.length && ntau[list[ptr]] <= tB) ptr++;
         const cnt = ptr - s0; o.cnt += cnt; if (cnt > maxCnt) maxCnt = cnt;
-        o.bars.push([x0, selX[n], span > 0 ? acc / span * 720 : 0, cnt, s0, ptr]); acc = 0; span = 0; x0 = selX[n]; }
+        o.bars.push([x0, selX[n], span > 0 ? acc / span * 720 : 0, cnt, s0, ptr, tauOf(selIdx[n]), acc, span, tauB0]); acc = 0; span = 0; x0 = selX[n]; tauB0 = tauOf(selIdx[n]); }
     }
     for (const v of o.bins) if (v > maxBin) maxBin = v;
   }
@@ -216,7 +255,7 @@ function rebuild(recalcSel) {
   const M = RB.lanes.length, n = selN;
   if (n < 2 || !M) return;
   if (vals.length !== M || (vals[0] && vals[0].length < n)) vals = RB.lanes.map(() => new Float32Array(n + 64));
-  if (recalcSel) { RB.lanes.forEach((it, m) => { laneValues(it, vals[m]); it.ret = vals[m][n - 1] - 1; }); computeTurnover();
+  if (recalcSel) { RB.lanes.forEach((it, m) => { laneValues(it, vals[m]); it.ret = it.ratio[n - 1] - 1; }); computeTurnover();
     RB.yTarget = HY / (RB.vHi - RB.vLo); RB.yLoT = RB.vLo; if (!RB.yInit) { RB.yScale = RB.yTarget; RB.yLo = RB.yLoT; RB.yInit = true; } }
   if (!isFinite(RB.yScale) || RB.yScale <= 0) { RB.yScale = RB.yTarget; RB.yLo = RB.yLoT; }
   const pos = ensureAttr(topGeo, "position", M * n * 2, 3), col = ensureAttr(topGeo, "color", M * n * 2, 3);
@@ -230,16 +269,15 @@ function rebuild(recalcSel) {
       const y = yOf(v[k]), x = selX[k], o = (m * n + k) * 6;
       P[o] = x; P[o + 1] = y; P[o + 2] = it.z0; P[o + 3] = x; P[o + 4] = y; P[o + 5] = it.z1;
       C[o] = C[o + 3] = cr; C[o + 1] = C[o + 4] = cg; C[o + 2] = C[o + 5] = cb;
-      if (k > 0) { const q = li * 6; LP[q] = selX[k - 1]; LP[q + 1] = yOf(v[k - 1]) + 0.05; LP[q + 2] = it.z1; LP[q + 3] = x; LP[q + 4] = y + 0.05; LP[q + 5] = it.z1;
+      if (k > 0 && !(RB.splitOn && tauOf(selIdx[k - 1]) <= RB.tauCut && tauOf(selIdx[k]) > RB.tauCut)) { const q = li * 6; LP[q] = selX[k - 1]; LP[q + 1] = yOf(v[k - 1]) + 0.05; LP[q + 2] = it.z1; LP[q + 3] = x; LP[q + 4] = y + 0.05; LP[q + 5] = it.z1;
         LC[q] = LC[q + 3] = lr; LC[q + 1] = LC[q + 4] = lg; LC[q + 2] = LC[q + 5] = lb; li++; }
     }
   }
-  if (RB.idxM !== M || RB.idxN !== n) {
-    const ind = new Uint32Array(M * (n - 1) * 6); let q = 0;
-    for (let m = 0; m < M; m++) for (let k = 0; k < n - 1; k++) { const a = (m * n + k) * 2; ind[q++] = a; ind[q++] = a + 1; ind[q++] = a + 2; ind[q++] = a + 1; ind[q++] = a + 3; ind[q++] = a + 2; }
-    topGeo.setIndex(new THREE.BufferAttribute(ind, 1)); RB.idxM = M; RB.idxN = n;
-  }
-  topGeo.setDrawRange(0, M * (n - 1) * 6); lineGeo.setDrawRange(0, li * 2);
+  { const ind = new Uint32Array(M * (n - 1) * 6); let q = 0;
+    for (let m = 0; m < M; m++) for (let k = 0; k < n - 1; k++) { if (RB.splitOn && tauOf(selIdx[k]) <= RB.tauCut && tauOf(selIdx[k + 1]) > RB.tauCut) continue;
+      const a = (m * n + k) * 2; ind[q++] = a; ind[q++] = a + 1; ind[q++] = a + 2; ind[q++] = a + 1; ind[q++] = a + 3; ind[q++] = a + 2; }
+    topGeo.setIndex(new THREE.BufferAttribute(ind.subarray(0, q), 1)); topGeo.setDrawRange(0, q); RB.idxN = n; RB.idxM = M; RB.quadsPerLane = q / 6 / M; }
+  lineGeo.setDrawRange(0, li * 2);
   for (const a of [pos, col, lpos, lcol]) a.needsUpdate = true;
   buildVolume();
   for (const g of [topGeo, lineGeo, volGeo, profGeo, newsGeo, gridGeo, seamGeo]) g.boundingSphere = BIG;
@@ -255,6 +293,9 @@ function quads(geo, rects) {   // rects: [x0, y0, x1, y1, z, r, g, b] vertical q
   geo.setDrawRange(0, rects.length * 6); pos.needsUpdate = col.needsUpdate = true;
 }
 function ownerZ(o) { const a = o.lanes[0], b = o.lanes[o.lanes.length - 1]; return [(a.z0 + b.z1) / 2, a.z0, b.z1]; }
+const BG = [0x0b / 255, 0x0e / 255, 0x14 / 255], FADE_VOL = 0.55, FADE_NEWS = 0.5;   // tracks are faded toward the background; the hovered lane is drawn at full strength
+const fade = (c, f) => c.map((v, i) => BG[i] + (v - BG[i]) * f);
+const fadeColor = (c, f) => { c.r = BG[0] + (c.r - BG[0]) * f; c.g = BG[1] + (c.g - BG[1]) * f; c.b = BG[2] + (c.b - BG[2]) * f; return c; };
 function buildVolume() {
   const bars = [], prof = [], nb = [], show = RB.hasDv && RB.maxRate > 0, hasNews = !!(RB.news && RB.news.length), Wc = new THREE.Color(1, 1, 1);
   RB.newsHit = []; RB.volHit = []; RB.profHit = []; RB.volRects = []; RB.profRects = []; RB.lit = { lane: RB.sel, vol: 0, news: 0, prof: 0 };
@@ -263,15 +304,22 @@ function buildVolume() {
   RB.owners.forEach((o, oi) => {
     const [zc, za, zb] = ownerZ(o), w = zb - za, hot = RB.sel === oi, dim = RB.sel !== null && !hot ? 0.35 : 1, c = o.color.clone().multiplyScalar(0.8 * dim);
     if (hot) c.lerp(Wc, 0.4);
-    const nc = hot ? [1, 0.95, 0.7] : [NEWS_COLOR[0] * dim, NEWS_COLOR[1] * dim, NEWS_COLOR[2] * dim];
+    const nc = hot ? [1, 0.95, 0.7] : fade([NEWS_COLOR[0] * dim, NEWS_COLOR[1] * dim, NEWS_COLOR[2] * dim], FADE_NEWS);
+    if (!hot) { c.copy(fadeColor(c, FADE_VOL)); }
     const cnt = k => { if (hot) RB.lit[k]++; };
     if (show) { for (const [x0, x1, rate] of o.bars) { const hh = Math.min(1, rate / RB.maxRate) * VH; if (hh > 0.01) { const r = [x0 + (x1 - x0) * 0.08, 0, x1 - (x1 - x0) * 0.08, hh, zc - 0.2 * w, c.r, c.g, c.b]; bars.push(r); RB.volHit.push(oi); RB.volRects.push(r); cnt("vol"); } }
-      for (let b = 0; b < NBINS; b++) { const v = o.bins[b]; if (!(v > 0)) continue; const y = Y0 + (RB.vLo + (b + 0.5) / NBINS * (RB.vHi - RB.vLo) - RB.yLo) * RB.yScale;
-        const r = [PROF_X, y - bh * 0.42, PROF_X + v / RB.maxBin * PROF_LEN, y + bh * 0.42, zc, c.r, c.g, c.b]; prof.push(r); RB.profHit.push(oi); RB.profRects.push(r); cnt("prof"); } }
+      for (let b = 0; b < NBINS; b++) { const v = o.bins[b]; if (!(v > 0)) continue; const yl = RB.rLo + (b + 0.5) / NBINS * (RB.rHi - RB.rLo), y = Y0 + ((RB.mode === "sigma" ? sigmaLevel(o, yl) : yl) - RB.yLo) * RB.yScale;
+        if (!isFinite(y)) continue; const hb = RB.mode === "sigma" ? bh * 0.42 * Math.min(1, Math.log(RB.rHi / RB.rLo) / Math.max(1e-9, RB.vHi - RB.vLo)) : bh * 0.42;
+        const r = [PROF_X, y - hb, PROF_X + v / RB.maxBin * PROF_LEN, y + hb, zc, c.r, c.g, c.b]; prof.push(r); RB.profHit.push(oi); RB.profRects.push(r); cnt("prof"); } }
     for (const bar of o.bars) { if (bar[3] > 0) { const hh = Math.max(0.9, Math.min(1, bar[3] / RB.maxCnt) * VH), [x0, x1] = bar;
       nb.push([x0 + (x1 - x0) * 0.1, 0, x1 - (x1 - x0) * 0.1, hh, zc + 0.2 * w, nc[0], nc[1], nc[2]]); RB.newsHit.push([o, bar, oi]); cnt("news"); } }
   });
   quads(volGeo, bars); quads(profGeo, prof); quads(newsGeo, nb);
+  const ticks = [];
+  if (RB.splitOn && RB.gapX) { const xm = (RB.gapX[0] + RB.gapX[1]) / 2;
+    RB.owners.forEach((o, oi) => { const [zc, za, zb] = ownerZ(o), w = zb - za, dim = RB.sel !== null && RB.sel !== oi ? 0.35 : 1;
+      ticks.push([xm - 0.12, 0, xm + 0.12, VH + CTICK_H, zc - 0.45 * w, 1.0 * dim, 0.85 * dim, 0.3 * dim]); ticks.push([xm - 0.12, 0, xm + 0.12, VH + CTICK_H, zc + 0.45 * w, 1.0 * dim, 0.85 * dim, 0.3 * dim]); }); }
+  quads(cutGeo, ticks); cutMesh.visible = ticks.length > 0;
 }
 function niceStep(range, n) { const raw = range / n, e = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / e; return (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * e; }
 function buildGrid() {
@@ -281,10 +329,13 @@ function buildGrid() {
   if (RB.days === 1) { RB.dayMarks = []; for (let h = 10; h <= 16; h++) { const t = RB.histSteps + (h * 60 - 570) * 12; if (t > RB.tauStart && t <= RB.tauNow) { const x = xs(t); segs.push(x, 0, 0, x, 0, DZ); RB.dayMarks.push({ x, day: h + ":00" }); } } }
   // index levels (window start = 100) on the back wall; turnover baseline and top on the floor edge
   const lo = 100 * RB.vLo, hi = 100 * RB.vHi, st = niceStep(hi - lo, 5); RB.yTicks = [];
-  for (let v = Math.ceil(lo / st) * st; v <= hi + 1e-9; v += st) { const y = Y0 + (v / 100 - RB.yLo) * RB.yScale; segs.push(0, y, 0, L, y, 0); RB.yTicks.push({ v, y, st }); }
+  if (RB.mode === "sigma") { const a = RB.vLo, b = RB.vHi, s2 = niceStep(b - a, 5); for (let v = Math.ceil(a / s2) * s2; v <= b + 1e-9; v += s2) { const y = Y0 + (v - RB.yLo) * RB.yScale; segs.push(0, y, 0, L, y, 0); RB.yTicks.push({ v, y, st: s2, sig: true }); } }
+  else for (let v = Math.ceil(lo / st) * st; v <= hi + 1e-9; v += st) { const y = Y0 + (v / 100 - RB.yLo) * RB.yScale; segs.push(0, y, 0, L, y, 0); RB.yTicks.push({ v, y, st }); }
   segs.push(0, Y0, 0, 0, Y0 + HY, 0, 0, 0, DZ, L, 0, DZ, 0, 0, 0, 0, 0, DZ, 0, VH, 0, L, VH, 0);
   gridGeo.setAttribute("position", new THREE.Float32BufferAttribute(segs, 3));
-  if (RB.focusOn) { const x = L * (1 - FOCUS_SHARE); seamGeo.setAttribute("position", new THREE.Float32BufferAttribute([x, 0, 0, x, 0, DZ, x, 0, 0, x, Y0 + HY, 0], 3)); seam.computeLineDistances(); seam.visible = true; } else seam.visible = false;
+  if (RB.splitOn && RB.gapX) { const [g0, g1] = RB.gapX, xm = (g0 + g1) / 2;
+      seamGeo.setAttribute("position", new THREE.Float32BufferAttribute([g0, 0, 0, g0, 0, DZ, g1, 0, 0, g1, 0, DZ, xm, 0, 0, xm, Y0 + HY, 0], 3)); seam.computeLineDistances(); seam.visible = true; }
+    else if (RB.focusOn) { const x = L * (1 - FOCUS_SHARE); seamGeo.setAttribute("position", new THREE.Float32BufferAttribute([x, 0, 0, x, 0, DZ, x, 0, 0, x, Y0 + HY, 0], 3)); seam.computeLineDistances(); seam.visible = true; } else seam.visible = false;
 }
 // ---------- labels: re-projected from their 3D anchors on every rendered frame ----------
 const v3 = new THREE.Vector3();
@@ -312,7 +363,7 @@ function placeLabels() {
   const order = RB.lanes.map((_, m) => m).sort((a, b) => (RB.lanes[b].cap || 0) - (RB.lanes[a].cap || 0));
   const big = RB.level === "top" || (RB.lanes[0] && RB.lanes[0].kind === "sub") ? 99 : 30;
   order.forEach((m, r) => { const it = RB.lanes[m], d = RB.labels[m];
-    const ret = it.ret, h = it.name + " <span class=" + (ret >= 0 ? "pos" : "neg") + ">" + (isFinite(ret) ? (100 * (1 + ret)).toFixed(1) : "--") + "</span>";
+    const ret = it.ret, h = it.name + " <span class=" + (ret >= 0 ? "pos" : "neg") + ">" + (RB.mode === "sigma" ? (isFinite(sigmaNow(it)) ? (sigmaNow(it) >= 0 ? "+" : "") + sigmaNow(it).toFixed(2) + "\u03c3" : "--") : isFinite(ret) ? (100 * (1 + ret)).toFixed(1) : "--") + "</span>";
     if (d._h !== h) { d.innerHTML = h; d._h = h; }
     d.classList.toggle("hot", RB.sel === m); d.classList.toggle("dimmed", RB.sel !== null && RB.sel !== m);
     if (r >= big && RB.sel !== m) { d.style.display = "none"; d.dataset.ax = ""; return; }
@@ -325,9 +376,9 @@ function placeLabels() {
   const put = (txt, anchor, dx, dy, cls) => { const d = RB.axisDivs[a++]; d.className = "lab axis" + (cls ? " " + cls : ""); const s = project(...anchor); if (!s) { d.style.display = "none"; return; }
     d.textContent = txt; d.style.display = "block"; d.style.transform = "translate(" + (s[0] + dx).toFixed(1) + "px," + (s[1] + dy).toFixed(1) + "px)"; d.dataset.ax = s[0].toFixed(1); d.dataset.ay = s[1].toFixed(1); d.dataset.ox = dx; d.dataset.oy = dy; };
   marks.forEach((dm, j) => { if (j % step) { RB.axisDivs[a++].style.display = "none"; return; } put(RB.days === 1 ? dm.day : dm.day.slice(5), [dm.x, 0, -2], -6, -18); });
-  ticks.forEach(t => put(t.v.toFixed(t.st < 1 ? 1 : 0), [-1, t.y, 0], -44, -7));
+  ticks.forEach(t => put(t.sig ? (t.v > 0 ? "+" : "") + t.v.toFixed(t.st < 1 ? 1 : 0) + "\u03c3" : t.v.toFixed(t.st < 1 ? 1 : 0), [-1, t.y, 0], -44, -7));
   put("tracks under each lane: turnover bar top = " + (RB.maxRate * 100).toFixed(RB.maxRate * 100 < 1 ? 2 : 1) + "% of cap/hr | gold = Benzinga stories, top = " + RB.maxCnt, [-1, 0, DZ + 3], -60, 6, "vol");
-  put(RB.focusOn ? "last hour at 5 s" : "", [L * (1 - FOCUS_SHARE), Y0 + HY + 1, 0], -30, -16);
+  put(RB.splitOn && RB.gapX ? "cutoff: last " + Math.round((RB.tauNow - RB.tauCut) / 12) + " min at 5 s" : RB.focusOn ? "last hour at 5 s" : "", [RB.splitOn && RB.gapX ? (RB.gapX[0] + RB.gapX[1]) / 2 : L * (1 - FOCUS_SHARE), Y0 + HY + 1, 0], -30, -16);
   put(RB.hasDv && RB.maxRate > 0 ? "turnover by index level" : "", [PROF_X, Y0 + HY + 1, 0], 0, -16, "vol");
   for (; a < RB.axisDivs.length; a++) RB.axisDivs[a].style.display = "none";
 }
@@ -364,14 +415,44 @@ const ray = new THREE.Raycaster(), mouse = new THREE.Vector2();
 function pick(ev) {
   const r = renderer.domElement.getBoundingClientRect(); mouse.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
   ray.setFromCamera(mouse, camera); const hits = ray.intersectObject(topMesh, false);
-  if (!hits.length || RB.idxN < 2) return -1; return Math.floor(hits[0].faceIndex / (2 * (RB.idxN - 1)));
+  if (!hits.length || RB.idxN < 2) return -1; return Math.floor(hits[0].faceIndex / (2 * RB.quadsPerLane));
 }
 const ET = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 const dec = t => { const d = document.createElement("textarea"); d.innerHTML = t; return d.value; };
 const esc = t => dec(String(t)).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+// ---------- hover timestamps (ET) ----------
+const ETF0 = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+const ETF = { format: ms => ETF0.format(ms).replace(/(\d{4}), /, "$1 ") };
+const ETH = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+function tauMs(tau) {   // trading-time step -> wall clock ms; tau is the END of its 5 s step
+  const S = RB.sess; let a = S[0]; for (const x of S) { if (tau >= x.off) a = x; }
+  return a.open + (tau - a.off) * 5000;
+}
+function fmtFull(tau) { return ETF.format(tauMs(tau)) + " ET"; }
+function fmtSpan(t0, t1) {   // "Dec 9, 2026 10:05:00 to 10:10:00 ET" (adds the date on the end when it differs)
+  const a = ETF.format(tauMs(t0)), b = ETF.format(tauMs(t1)); return a.slice(0, 12) === b.slice(0, 12) ? a + " to " + ETH.format(tauMs(t1)) + " ET" : a + " ET to " + b + " ET"; }
+function barTime(bar) { const t0 = bar[9], t1 = bar[6]; if (t0 === undefined) return null; return t1 - t0 <= 1 ? fmtFull(t1) : fmtSpan(t0, t1); }
+function hoverTime(hit, o) {
+  if (hit.kind === "prof") { const t0 = tauOf(selIdx[0]), t1 = tauOf(selIdx[selN - 1]); return ["Profile covers", fmtSpan(t0, t1)]; }
+  if (hit.kind === "vol" && o) {   // the bar under the cursor: nearest bar of this lane whose x range contains the hit
+    const bars = o.bars; let best = null, bd = Infinity; for (const b of bars) { const d = hit.x < b[0] ? b[0] - hit.x : hit.x > b[1] ? hit.x - b[1] : 0; if (d < bd) { bd = d; best = b; } }
+    const w = best && barTime(best); if (!w) return null;
+    let k = 0, bd2 = Infinity; for (let n = 0; n < selN; n++) { const d = Math.abs(selX[n] - hit.x); if (d < bd2) { bd2 = d; k = n; } }
+    const lane = RB.lanes[hit.lane]; return ["Bar covers", w, lane && lane.kind === "stock" ? pxAt(selIdx[k], lane.i) : NaN, k]; }
+  if (hit.kind === "ribbon") {   // nearest drawn data point to the cursor's position along the time axis
+    let k = 0, bd = Infinity; for (let n = 0; n < selN; n++) { const d = Math.abs(selX[n] - hit.x); if (d < bd) { bd = d; k = n; } }
+    const tk = tauOf(selIdx[k]);
+    const lane = RB.lanes[hit.lane], pv = lane && lane.kind === "stock" ? pxAt(selIdx[k], lane.i) : NaN;
+    if (RB.days === 1 || (RB.splitOn && tk > RB.tauCut) || (!RB.splitOn && RB.focusOn && tk > RB.tauR)) return ["Time", fmtFull(tk), pv, k];
+    // decimated history: the point is the close of a bucket ending here; it covers from the previous drawn point
+    const tp = k > 0 ? tauOf(selIdx[k - 1]) : tauOf(selIdx[0]);
+    return k > 0 && tk - tp > 1 ? ["Bucket close, covers", fmtSpan(tp, tk), pv, k] : ["Time", fmtFull(tk), pv, k]; }
+  return null;
+}
 function showNews(tip, [o, bar, oi], ev) {
   const ids = o.news.slice(bar[4], bar[5]), shown = ids.slice(0, 10);
-  tip.innerHTML = "<h4>" + esc(o.name) + " <span style='color:#7f8aa0;font-weight:400'>" + ids.length + " Benzinga " + (ids.length === 1 ? "story" : "stories") + "</span></h4><table>" +
+  const bw = barTime(bar);
+  tip.innerHTML = "<h4>" + esc(o.name) + " <span style='color:#7f8aa0;font-weight:400'>" + ids.length + " Benzinga " + (ids.length === 1 ? "story" : "stories") + "</span></h4>" + (bw ? "<div style='color:#c9d3e3;margin-bottom:3px'>bar covers " + bw + "</div>" : "") + "<table>" +
     shown.map(j => "<tr><td style='white-space:nowrap;color:#ffd84d'>" + ET.format(RB.news[j][0]) + "</td><td style='white-space:normal;max-width:340px'>" + esc(RB.news[j][2].length > 120 ? RB.news[j][2].slice(0, 117) + "..." : RB.news[j][2]) + "</td></tr>").join("") + "</table>" +
     (ids.length > shown.length ? "<div style='color:#7f8aa0'>+" + (ids.length - shown.length) + " more</div>" : "") + "<div style='color:#7f8aa0;margin-top:4px'>times in ET; stories outside market hours count in the next open</div>";
   tip.style.display = "block"; renderer.domElement.style.cursor = "default"; tip.style.left = Math.min(window.innerWidth - tip.offsetWidth - 8, ev.clientX + 14) + "px"; tip.style.top = Math.min(window.innerHeight - tip.offsetHeight - 8, ev.clientY + 14) + "px";
@@ -388,9 +469,10 @@ function pickAny(ev) {
   ray.setFromCamera(mouse, camera); const objs = [];
   if (RB.idxN >= 2) objs.push(topMesh); if (volMesh.visible) objs.push(volMesh, profMesh); if (newsMesh.visible) objs.push(newsMesh);
   const h = ray.intersectObjects(objs, false)[0]; if (!h) return { lane: -1, news: null, kind: null };
-  if (h.object === topMesh) return { lane: Math.floor(h.faceIndex / (2 * (RB.idxN - 1))), news: null, kind: "ribbon" };
+  const hx = h.point.x - content.position.x;
+  if (h.object === topMesh) return { lane: Math.floor(h.faceIndex / (2 * RB.quadsPerLane)), news: null, kind: "ribbon", x: hx };
   const f = Math.floor(h.faceIndex / 2);
-  if (h.object === volMesh) return { lane: RB.volHit[f], news: null, kind: "vol" };
+  if (h.object === volMesh) return { lane: RB.volHit[f], news: null, kind: "vol", x: hx, f };
   if (h.object === profMesh) return { lane: RB.profHit[f], news: null, kind: "prof" };
   const nb = RB.newsHit[f]; return nb ? { lane: nb[2], news: nb, kind: "news" } : { lane: -1, news: null, kind: null };
 }
@@ -398,12 +480,17 @@ renderer.domElement.addEventListener("pointermove", ev => {
   const hit = pickAny(ev), m = hit.lane, tip = document.getElementById("tip");
   setHover(m);
   const nbar = hit.news; if (nbar) { showNews(tip, nbar, ev); return; }
+  RB.lastHit = hit;
   if (m < 0) { tip.style.display = "none"; renderer.domElement.style.cursor = "grab"; return; }
   renderer.domElement.style.cursor = "pointer"; const it = RB.lanes[m], o = RB.owners.find(q => q.lanes.includes(it));
   const capNow = it.kind === "stock" ? RB.shares[it.i] * rowAt(RB.nowP)[it.i] : it.kind === "sector" ? RB.secCap[it.ref][RB.nowP] : RB.subCap[it.ref][RB.nowP];
   const wl = RB.days === 1 ? "session" : RB.days + "d";
+  const when = hoverTime(hit, o), atK = when && when[3] !== undefined ? when[3] : null;
   tip.innerHTML = "<h4>" + it.name + (it.kind === "stock" ? " <span style='color:#7f8aa0;font-weight:400'>" + RB.meta.names[it.i] + "</span>" : "") + "</h4><table>" +
-    "<tr><td>Index (" + wl + " start = 100)</td><td class=" + (it.ret >= 0 ? "pos" : "neg") + ">" + (isFinite(it.ret) ? (100 * (1 + it.ret)).toFixed(2) : "--") + "</td></tr>" +
+    (when ? "<tr><td>" + when[0] + "</td><td style='white-space:nowrap'>" + when[1] + "</td></tr>" : "") +
+    "<tr><td>Index (" + wl + " start = 100)</td><td class=" + (it.ret >= 0 ? "pos" : "neg") + ">" + (isFinite(it.ret) ? (100 * (1 + it.ret)).toFixed(2) : "--") + (atK && it.ratio && isFinite(it.ratio[atK]) ? " <span style='color:#7f8aa0'>(at that time " + (100 * it.ratio[atK]).toFixed(2) + ")</span>" : "") + "</td></tr>" +
+    (it.kind === "stock" && when && when[2] !== undefined ? "<tr><td>Price at that time</td><td>" + (isFinite(when[2]) ? when[2].toFixed(2) : "--") + "</td></tr>" : "") +
+    "<tr><td>Std devs (" + wl + " window)</td><td>" + (atK && isFinite(sigmaAt(it, atK)) ? sigmaAt(it, atK).toFixed(2) + " sigma at that time, " : "") + (isFinite(sigmaNow(it)) ? sigmaNow(it).toFixed(2) + " sigma latest" : "--") + (it.sigma > 0 ? " <span style='color:#7f8aa0'>(1-min sigma " + (it.sigma * 100).toFixed(3) + "%)</span>" : "") + "</td></tr>" +
     (it.kind === "stock" ? "<tr><td>Price</td><td>" + rowAt(RB.nowP)[it.i].toFixed(2) + "</td></tr><tr><td>Sub-industry</td><td>" + RB.subs[it.grp].name + "</td></tr>"
       : "<tr><td>Stocks</td><td>" + (it.kind === "sector" ? RB.sectors[it.ref].members.length : RB.subs[it.ref].members.length) + "</td></tr>") +
     "<tr><td>Mkt cap</td><td>" + fmtCap(capNow) + "</td></tr>" +
@@ -437,11 +524,13 @@ function updateCrumb() {
   const sb = document.getElementById("rbStocks"); if (sb) { sb.style.display = RB.level === "sector" ? "" : "none"; sb.textContent = RB.showStocks ? "Show: stocks by sub-industry" : "Show: sub-industries"; }
   const info = document.getElementById("rbInfo"), h = RB.meta && RB.meta.hist;
   info.textContent = (h ? h.sessions.length + " prior sessions at 1-min closes (" + h.sessions[0].day + " to " + h.sessions[h.sessions.length - 1].day + ") + today at 5 s, all from Massive 1 s bars. " : "No back-filled history: today only. ") +
-    (RB.days === 1 ? "1d: the viewed session at every 5 s close, indexed to 100 at the prior close. " : "Drawn: last hour at 5 s, older in " + BUCKET[RB.days] / 12 + "-min closes, indexed to 100 at the window start (" + RB.days + " sessions). ") +
+    (RB.mode === "sigma" ? "Std devs mode: each series is plotted as ln(P_t / P_start) / (sigma * sqrt(elapsed minutes)), where sigma is the sample standard deviation of that series' own 1-minute log returns (sampled at every 1-minute boundary, so the 5 s and decimated drawing rates do not affect it) over the selected window; recomputed as the window rolls. Sectors and sub-industries use their own index series. " : "") +
+    (RB.days === 1 ? "1d: the viewed session at every 5 s close" + (RB.mode === "sigma" ? ", starting at the prior close. " : ", indexed to 100 at the prior close. ") : "Drawn: last hour at 5 s, older in " + BUCKET[RB.days] / 12 + "-min closes" + (RB.mode === "sigma" ? ". " : ", indexed to 100 at the window start (" + RB.days + " sessions). ")) +
     (RB.hasDv ? "Blue-tinted bars under each ribbon: dollar volume / market cap, % per hour (1-min or longer bars). Right end: the same turnover summed by index level over the window. " : "No volume in this data source. ") + newsInfo();
 }
 // ---------- controls ----------
 document.querySelectorAll("#winBtns button").forEach(b => b.onclick = () => { RB.days = +b.dataset.d; document.querySelectorAll("#winBtns button").forEach(x => x.classList.toggle("on", x === b)); RB.yInit = false; updateCrumb(); rebuild(true); });
+document.querySelectorAll("#modeBtns button").forEach(b => b.onclick = () => { RB.mode = b.dataset.m; document.querySelectorAll("#modeBtns button").forEach(x => x.classList.toggle("on", x === b)); RB.yInit = false; updateCrumb(); rebuild(true); });
 document.getElementById("rbReset").onclick = resetIso;
 document.getElementById("rbAxis").onclick = e => { RB.focus = !RB.focus; e.target.textContent = RB.focus ? "Time: focus" : "Time: linear"; rebuild(true); };
 const toggleStocks = () => { if (RB.level !== "sector") return; RB.showStocks = !RB.showStocks; RB.sel = null; RB.yInit = false; layoutLanes(null); updateCrumb(); };
@@ -449,6 +538,14 @@ document.getElementById("rbStocks").onclick = toggleStocks;
 window.addEventListener("keydown", ev => { if (!RB.active || ev.target.tagName === "INPUT") return; if (ev.key === "Backspace" || ev.key === "Escape") up(); if (ev.key === "i" || ev.key === "I") resetIso(); if (ev.key === "s" || ev.key === "S") toggleStocks(); });
 // ---------- hooks from the main script ----------
 RB.drill = drill; RB.drillSub = drillSub; RB.up = up; RB.toggleStocks = toggleStocks; RB.rebuild = rebuild; RB.renderer = renderer; RB.camera = camera; RB.controls = controls; RB.resetIso = resetIso; RB.content = content; RB.THREE = THREE;
+RB.ptScreen = (kind, m, q) => {   // page coordinates of a point at fraction q along the time axis on lane m's ribbon, turnover bars, news bars or profile
+  const r = wrap.getBoundingClientRect(), it = RB.lanes[m], k = Math.max(0, Math.min(selN - 1, Math.round((selN - 1) * q)));
+  const px = (x, y, z, world) => { const sc = project(x + (world ? 0 : content.position.x), y, z); return sc ? [sc[0] + r.left, sc[1] + r.top] : null; };
+  if (kind === "ribbon") return px(selX[k], yOf(vals[m][k]), (it.z0 + it.z1) / 2);
+  if (kind === "prof") { const rs = RB.profRects.filter((q2, i) => RB.profHit[i] === m); if (!rs.length) return null; const q3 = rs[Math.floor(rs.length / 2)]; return px((q3[0] + q3[2]) / 2, (q3[1] + q3[3]) / 2, q3[4], true); }
+  const o = RB.owners[m]; if (!o) return null; const [zc, za, zb] = ownerZ(o), w = zb - za;
+  const bars = o.bars.filter(b => kind === "vol" ? b[2] > 0 : b[3] > 0); if (!bars.length) return null; const b = bars[Math.max(0, Math.min(bars.length - 1, Math.round((bars.length - 1) * q)))];
+  return px((b[0] + b[1]) / 2, 0.4, kind === "vol" ? zc - 0.2 * w : zc + 0.2 * w); };
 RB.probe = (kind, m) => {   // page coordinates where hovering resolves to element kind of lane m, verified by the same raycast the pointer uses
   const r = wrap.getBoundingClientRect(), cands = [];
   const toPage = (x, y, z, inWorld) => { const sc = project(x + (inWorld ? 0 : content.position.x), y, z); return sc ? [sc[0] + r.left, sc[1] + r.top] : null; };
@@ -458,6 +555,22 @@ RB.probe = (kind, m) => {   // page coordinates where hovering resolves to eleme
   else if (kind === "news") RB.newsHit.forEach(([o, bar, oi]) => { if (oi === m) { const [zc, za, zb] = ownerZ(o); cands.push(toPage((bar[0] + bar[1]) / 2, 0.4, zc + 0.2 * (zb - za))); } });
   else if (kind === "label") { const d = RB.labels[m]; if (d && d.style.display !== "none") { const b = d.getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; } return null; }
   for (const c of cands) { if (!c) continue; const el = document.elementFromPoint(c[0], c[1]); if (el && el.closest(".lab")) continue; const h = pickAny({ clientX: c[0], clientY: c[1] }); if (h.lane === m && h.kind === kind) return c; }
+  return null; };
+RB.probeAny = (kind, m, q) => {   // debug: a page point near fraction q along the time axis where the pointer raycast resolves to kind of lane m
+  const r = wrap.getBoundingClientRect(), cands = [];
+  const add = (x, y, z, inWorld) => { const sc = project(x + (inWorld ? 0 : content.position.x), y, z); if (sc) cands.push([sc[0] + r.left, sc[1] + r.top, x]); };
+  if (kind === "prof") { RB.profRects.forEach((q2, i) => { if (RB.profHit[i] === m) for (const fx of [0.5, 0.3, 0.7]) for (const fy of [0.5, 0.2, 0.8]) add(q2[0] + (q2[2] - q2[0]) * fx, q2[1] + (q2[3] - q2[1]) * fy, q2[4], true); }); }
+  else if (kind === "news") { RB.newsHit.forEach(([o, bar, oi]) => { if (oi === m) { const [zc, za, zb] = ownerZ(o); for (const fz of [0.2, 0.1, 0.3, 0.0]) add((bar[0] + bar[1]) / 2, 0.4, zc + fz * (zb - za)); } }); }
+  const xq = selX[0] + q * (selX[selN - 1] - selX[0]);
+  cands.sort((a, b) => Math.abs(a[2] - xq) - Math.abs(b[2] - xq));
+  for (const c of cands) { const el = document.elementFromPoint(c[0], c[1]); if (el && el.closest(".lab")) continue; const h = pickAny({ clientX: c[0], clientY: c[1] }); if (h.lane === m && (kind === "news" ? !!h.news : h.kind === kind)) return [c[0], c[1]]; }
+  return null; };
+RB.probeAt = (kind, m, q) => {   // like RB.probe, but the turnover bar nearest fraction q along the lane's bars that the pointer raycast actually resolves to
+  const r = wrap.getBoundingClientRect(), rects = RB.volRects, hit = RB.volHit, idx = [];
+  hit.forEach((oi, i) => { if (oi === m) idx.push(i); }); if (!idx.length) return null;
+  const want = q * (idx.length - 1), order = idx.map((i, j) => [Math.abs(j - want), i]).sort((a, b) => a[0] - b[0]);
+  for (const [, i] of order) { const q2 = rects[i]; for (const fy of [0.5, 0.25, 0.75, 0.9]) { const sc = project((q2[0] + q2[2]) / 2, q2[1] + (q2[3] - q2[1]) * fy, q2[4]); if (!sc) continue; const c = [sc[0] + r.left, sc[1] + r.top];
+    const el = document.elementFromPoint(c[0], c[1]); if (el && el.closest(".lab")) continue; const h = pickAny({ clientX: c[0], clientY: c[1] }); if (h.lane === m && h.kind === "vol") return c; } }
   return null; };
 RB.newsScreen = k => { const h = RB.newsHit[k]; if (!h) return null; const [o, bar] = h, [zc, za, zb] = ownerZ(o), sc = project((bar[0] + bar[1]) / 2 + content.position.x, 0.4, zc + 0.2 * (zb - za)), r = wrap.getBoundingClientRect(); return sc ? [sc[0] + r.left, sc[1] + r.top] : null; };
 RB.headAnchor = headAnchor; RB.laneScreen = m => { const s = project(...headAnchor(m)), r = wrap.getBoundingClientRect(); return s ? [s[0] + r.left, s[1] + r.top] : [NaN, NaN]; };

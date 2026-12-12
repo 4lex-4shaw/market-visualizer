@@ -41,6 +41,8 @@ def link_test(pg, level, shot=None):
     for k in pts:
         pg.mouse.move(5, 300); pg.wait_for_timeout(250); x, y = pg.evaluate(f"RB.probe('{k}', {m})") or pts[k]; pg.mouse.move(x, y); pg.wait_for_timeout(450)
         st = pg.evaluate("({sel: RB.sel, lit: RB.lit, hotLabels: [...document.querySelectorAll('.lab.hot')].map(d => RB.labels.indexOf(d)), dimmed: document.querySelectorAll('.lab.dimmed').length, tip: document.getElementById('tip').style.display === 'block' ? document.getElementById('tip').innerText.slice(0, 40) : ''})")
+        # live ticks keep adding bars, so compare with the lane's element counts as they are at the moment of the hover
+        want = pg.evaluate(f"({{vol: RB.volHit.filter(x => x === {m}).length, news: RB.newsHit.filter(h => h[2] === {m}).length, prof: RB.profHit.filter(x => x === {m}).length}})")
         ok = st["sel"] == m and st["lit"]["vol"] == want["vol"] and st["lit"]["news"] == want["news"] and st["lit"]["prof"] == want["prof"] and st["hotLabels"] == [m] and st["dimmed"] >= pg.evaluate("RB.labels.filter(d => d.style.display !== 'none').length") - 1
         if k == "news" and "Benzinga" not in st["tip"]: ok = False
         rows.append((k, ok)); 
@@ -48,6 +50,24 @@ def link_test(pg, level, shot=None):
         if not ok: FAILS.append(f"{level}/{k}: {st} want {want}")
     print(f"hover link [{level}] lane {m} ({pg.evaluate(f'RB.lanes[{m}].name')}): elements lit vol {want['vol']} news {want['news']} profile {want['prof']} label 1 ->", ", ".join(f"{k}:{'ok' if ok else 'FAIL'}" for k, ok in rows))
     pg.mouse.move(5, 300); pg.wait_for_timeout(300)
+
+
+def time_test(pg, level):
+    """Hover the ribbon (history and last hour), a turnover bar, a news bar and the volume profile; each tooltip must carry an ET timestamp."""
+    pg.wait_for_timeout(300); res = []
+    for kind, q in (("ribbon", 0.3), ("ribbon", 0.95), ("vol", 0.3), ("news", 0.2), ("prof", 0.5)):
+        c = pg.evaluate(f"RB.probeAt('vol', 0, {q})" if kind == "vol" else f"RB.probeAny('{kind}', 0, {q})" if kind in ("news", "prof") else f"RB.ptScreen('{kind}', 0, {q})")
+        if not c: res.append(f"{kind}@{q}: no point"); FAILS.append(level + " time " + kind); continue
+        pg.mouse.move(5, 300); pg.wait_for_timeout(200); pg.mouse.move(c[0], c[1]); pg.wait_for_timeout(450)
+        t = pg.inner_text("#tip").replace("\n", " | ").replace("\t", " ") if pg.evaluate("document.getElementById('tip').style.display") == "block" else ""
+        hit = pg.evaluate("RB.lastHit ? RB.lastHit.kind : null")
+        need = {"ribbon": ("Time", "Bucket close"), "vol": ("Bar covers",), "news": ("bar covers",), "prof": ("Profile covers",)}[kind]
+        ok = " ET" in t and any(x in t for x in need) and (kind != "news" or "Benzinga" in t)
+        if kind == "ribbon" and q == 0.95 and "Time Dec" not in t and "Time " not in t: ok = False
+        if not ok: FAILS.append(f"{level} time {kind}@{q}: {t[:120]}")
+        res.append(f"{kind}@{q}: " + ("ok " if ok else "FAIL ") + t[:95])
+        if kind == "ribbon" and q == 0.3 and level == "sectors": pg.screenshot(path=str(out / f"{pre}ribbons_hover_time.png"))
+    print(f"hover time [{level}]", " || ".join(res)); pg.mouse.move(5, 300); pg.wait_for_timeout(200)
 
 with sync_playwright() as p:
     b = p.chromium.launch(executable_path=os.environ.get("CHROME", "/usr/bin/google-chrome"), headless=True, args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
@@ -80,6 +100,7 @@ with sync_playwright() as p:
         print(d + "d: points per series", pg.evaluate("RB.idxN"), "| index range", pg.evaluate("[(RB.vLo * 100).toFixed(2), (RB.vHi * 100).toFixed(2)]"))
         pg.screenshot(path=str(out / f"{pre}ribbons_top_{d}d.png"))
     pg.click("#winBtns button[data-d='7']"); pg.wait_for_timeout(800)
+    time_test(pg, "sectors")
     link_test(pg, "sectors", (("vol", out / f"{pre}ribbons_hover_link_sector.png")))
     x, y = pg.evaluate("RB.laneClick(0)"); pg.mouse.move(x, y); pg.wait_for_timeout(300); pg.mouse.click(x, y); pg.wait_for_timeout(1500)
     if pg.evaluate("RB.level") != "sector": print("click missed, drilling by call"); pg.evaluate("RB.drill(0)"); pg.wait_for_timeout(1500)
@@ -96,6 +117,7 @@ with sync_playwright() as p:
     x, y = pg.evaluate("RB.laneClick(0)"); pg.mouse.move(x, y); pg.wait_for_timeout(300); pg.mouse.click(x, y); pg.wait_for_timeout(1500)
     if pg.evaluate("RB.level") != "sub": print("click missed, drilling by call"); pg.evaluate("RB.drillSub(RB.lanes[0].ref)"); pg.wait_for_timeout(1500)
     print("sub-industry:", pg.inner_text("#crumb")[:140])
+    time_test(pg, "stocks in sub-industry")
     link_test(pg, "stocks in sub-industry", (("news", out / f"{pre}ribbons_hover_link_stock.png")))
     print("stock owners", pg.evaluate("RB.owners.filter(o => o.kind === 'stock').length"), "| stories in view per owner", pg.evaluate("RB.owners.slice(0, 6).map(o => o.name + ':' + o.cnt)"),
           "| volume bars", pg.evaluate("RB.owners[0].bars.filter(b => b[2] > 0).length"), "| news bars", pg.evaluate("RB.newsHit.length"))
@@ -110,5 +132,24 @@ with sync_playwright() as p:
     pg.screenshot(path=str(out / f"{pre}ribbons_subindustry_drilldown.png"))
     pg.click("#close"); pg.keyboard.press("Escape"); pg.wait_for_timeout(500); pg.keyboard.press("Escape"); pg.wait_for_timeout(800); print("back to", pg.evaluate("RB.level"))
     pg.keyboard.press("2"); pg.wait_for_timeout(600); print("tab", pg.evaluate("mv.S.view")); pg.keyboard.press("1")
+    # std-dev mode: toggle, labels in sigma, split kept, tooltip shows index, sigma at the hovered time and ET timestamp, at every level and window
+    pg.keyboard.press("1"); pg.wait_for_timeout(800)
+    pg.click("#modeBtns button[data-m=sigma]"); pg.wait_for_timeout(1500)
+    for level, nav in (("sectors", None), ("sub-industries", "RB.drill(0)"), ("stocks in sub-industry", "RB.drillSub(RB.lanes[0].ref)")):
+        if nav: pg.evaluate(nav); pg.wait_for_timeout(1500)
+        for d in ("7", "1", "28"):
+            pg.click(f"#winBtns button[data-d='{d}']"); pg.wait_for_timeout(1800)
+            lab = pg.evaluate("[...document.querySelectorAll('*')].filter(e => e.children.length === 0 && e.offsetParent && /σ$/.test(e.textContent.trim())).length")
+            ticks = pg.evaluate("RB.yTicks.filter(t => t.sig).length")
+            c = pg.evaluate("RB.ptScreen('ribbon', 0, 0.6)")
+            pg.mouse.move(5, 300); pg.wait_for_timeout(200); pg.mouse.move(c[0], c[1]); pg.wait_for_timeout(450)
+            t = pg.inner_text("#tip").replace("\n", " | ").replace("\t", " ") if pg.evaluate("document.getElementById('tip').style.display") == "block" else ""
+            ok = pg.evaluate("RB.mode") == "sigma" and lab > 0 and ticks > 0 and " ET" in t and "sigma at that time" in t and "Index" in t and (pg.evaluate("RB.splitOn") or d == "1")
+            if not ok: FAILS.append(f"sigma {level} {d}d: labels {lab} ticks {ticks} split {pg.evaluate('RB.splitOn')} tip {t[:100]}")
+            print(f"sigma [{level}] {d}d:", "ok" if ok else "FAIL", f"labels with sigma {lab}, sigma ticks {ticks}, split {pg.evaluate('RB.splitOn')} |", t[:150])
+            if level == "sectors" and d == "7": pg.screenshot(path=str(out / f"{pre}ribbons_sigma_top_7d.png"))
+    pg.click("#winBtns button[data-d='7']"); pg.wait_for_timeout(1200)
+    pg.click("#modeBtns button[data-m=price]"); pg.wait_for_timeout(1200)
+    print("back to price mode:", pg.evaluate("RB.mode"), "sigma labels left", pg.evaluate("[...document.querySelectorAll('*')].filter(e => e.children.length === 0 && e.offsetParent && /σ$/.test(e.textContent.trim())).length"))
     b.close()
 print("console errors/warnings:", errs if errs else "none"); print("hover link failures:", FAILS if FAILS else "none")

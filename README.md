@@ -20,6 +20,12 @@ The same metric engine runs on a recorded session (Replay) or on a stream of 1-s
 
 ![hover linking on the Information Technology sector](docs/ribbons_hover_link.png)
 
+![std devs mode, sectors, 7d](docs/ribbons_sigma_top.png)
+
+![std devs mode, stock hover tooltip with timestamp, index, price and sigma](docs/ribbons_sigma_hover_stock.png)
+
+![hover tooltip with timestamp](docs/ribbons_hover_time.png)
+
 ![cluster view](docs/cluster.png)
 
 ![risk view, 60d IV vs skew](docs/risk_iv_skew.png)
@@ -57,7 +63,7 @@ The same metric engine runs on a recorded session (Replay) or on a stream of 1-s
   watchlists (11% of the stories that name an S&P 500 stock). Benzinga's data carries no primary-ticker flag. Stories
   published outside market hours (pre-market, after the close, weekends, holidays) are counted in the next session's opening
   bar, because the time axis has no overnight; hovering shows their real times.
-- **Volume profile**: at the right end of each group's ribbon, a horizontal histogram of the same turnover summed over the
+- **Volume profile**: to the right of each group's newest endpoint, separated from it by a gap, a horizontal histogram of the same turnover summed over the
   window by the group's index level (24 bins over the visible index range). Bar length is relative to the largest bin in view.
   The hover tooltip gives the window's total turnover as % of the group's cap.
 - **Dollar volume**: volume x VWAP of each Massive 1-second bar, summed per stock per 5 s bucket (history: per minute, log-quantised
@@ -65,9 +71,33 @@ The same metric engine runs on a recorded session (Replay) or on a stream of 1-s
 - **Windows**: 1d / 7d / 14d / 21d / 28d. 1d is the viewed session at every 5 s close, indexed to 100 at the prior close; it
   widens as the session runs rather than scrolling. The other windows are that many trading sessions of 5 s steps (4,680
   per full session) and scroll.
+- **Price / Std devs**: the toggle next to the window buttons switches the vertical axis. Price is the indexed view
+  (window start = 100). Std devs plots each series' move since the window start in units of its own volatility over the
+  selected window: ln(P_t / P_start) / (sigma * sqrt(elapsed minutes)), where sigma is the sample standard deviation (n - 1)
+  of that series' 1-minute log returns over the window. The returns are sampled at every 1-minute boundary (history is stored
+  at 1-minute closes, today at every 12th 5 s point, carrying the last price forward), so the mix of 5 s and decimated drawing
+  never enters sigma. The value is in units of the standard deviation expected for a move over the elapsed time under a
+  random walk with that volatility. Sectors and sub-industries use their own index series. Sigma and the window start are
+  recomputed on every rebuild, so the values follow the rolling window and the selected 1d to 28d window. Lane labels show
+  the latest sigma value, the back-wall axis shows sigma ticks, and the info line states the definition. The volume profile
+  bins stay binned by indexed level and are placed on the sigma axis at ln(level) / (sigma * sqrt(minutes to the newest point)).
+- **Cutoff split**: every lane (ribbon, turnover bars, news bars) has a physical gap of 6 units along the time axis at the
+  boundary where the decimated history meets the full 5 s last hour. The cutoff is the last bucket end at or before one hour
+  ago (exactly one hour ago on 1d). Short yellow ticks on each lane's tracks, dashed lines on the floor and the label
+  "cutoff: last N min at 5 s" mark it. The gap appears whenever at least one hour of the session has passed and there is
+  history before the cutoff, on every window including 1d, and in both Time: focus and Time: linear.
+- **Faded tracks**: turnover, news and volume profile bars are drawn faded (blended toward the background, opacity 0.55 to
+  0.6) so they do not crowd the price ribbons; the hovered lane's bars return to full strength.
+- **Hover timestamps**: every tooltip (ribbon, turnover bar, news bar, volume profile) shows the ET time under the cursor,
+  taken from the nearest drawn data point or bar to the cursor along the time axis. In the 5 s region (1d, or after the
+  cutoff) it is the exact time to the second, e.g. Dec 9, 2026 12:24:50 ET. In decimated history the ribbon tooltip gives
+  the bucket close and the span the bucket covers, e.g. Dec 7, 2026 11:20:00 to 11:25:00 ET. Turnover and news bars show
+  the span the bar covers, and the volume profile shows the window range it covers. The tooltip also shows the indexed
+  level (latest, and at the hovered time), the stock price at the hovered time, and the sigma value at the hovered time
+  and latest.
 - **FIFO**: on every 5 s tick the newest point enters at the right edge and the oldest leaves the left edge; between ticks
   the whole chart slides one step left so the motion is continuous. In Replay the tick rate follows the playback speed.
-- **Time axis**: Time: focus (default) gives the last hour 22% of the width so 5 s moves are visible next to four weeks
+- **Time axis**: Time: focus (default) gives the last hour 11% of the width so 5 s moves are visible next to four weeks
   of history; Time: linear spaces all trading time evenly. Overnight gaps are removed in both.
 - **Hover linking**: hovering a lane's ribbon, its turnover bars, its news bars, its volume profile or its label highlights all
   of them together (brighter colours and a white outlined label) and dims every other lane. It works at every level: sector,
