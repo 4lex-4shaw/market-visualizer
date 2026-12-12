@@ -3,7 +3,7 @@ errors, FIFO scrolling, the 1d..28d windows, the turnover track and volume profi
 navigation, the stock drilldown panel, and that every label stays on its projected 3D anchor at several camera azimuths.
 Screenshots go to output/ (prefix live_ in live mode).
 Usage: python scripts/check_ribbons.py [replay .mvz relative to repo root] [--live ws://127.0.0.1:8765]"""
-import os, sys, math, functools, http.server, socketserver, threading, pathlib
+import os, sys, math, random, functools, http.server, socketserver, threading, pathlib
 from playwright.sync_api import sync_playwright
 R = pathlib.Path(__file__).resolve().parents[1]
 args = sys.argv[1:]; live = None
@@ -151,5 +151,52 @@ with sync_playwright() as p:
     pg.click("#winBtns button[data-d='7']"); pg.wait_for_timeout(1200)
     pg.click("#modeBtns button[data-m=price]"); pg.wait_for_timeout(1200)
     print("back to price mode:", pg.evaluate("RB.mode"), "sigma labels left", pg.evaluate("[...document.querySelectorAll('*')].filter(e => e.children.length === 0 && e.offsetParent && /σ$/.test(e.textContent.trim())).length"))
+    # no-lookahead: sigma_t and the plotted std-dev value at every point must be unchanged when the data after a random step k is removed
+    import random
+    rnd = random.Random(20261212)
+    pg.evaluate("mv.setStep(4000)"); pg.evaluate("RB.up()"); pg.wait_for_timeout(1500)
+    if pg.evaluate("RB.mode") != "sigma": pg.click("#modeBtns button[data-m=sigma]"); pg.wait_for_timeout(1200)
+    for level, nav in (("sectors", "RB.level !== 'top' ? RB.up() : 0"), ("sub-industries", "RB.drill(0)"), ("stocks in sub-industry", "RB.drillSub(RB.lanes[0].ref)")):
+        pg.evaluate(nav); pg.wait_for_timeout(1500)
+        for d in ("1", "7", "28"):
+            pg.evaluate("mv.setStep(4000)"); pg.click(f"#winBtns button[data-d='{d}']"); pg.wait_for_timeout(1500)
+            full = pg.evaluate("RB.sigmaDump()"); k = rnd.randint(900, 3800)
+            pg.evaluate(f"mv.setStep({k})"); pg.wait_for_timeout(1200)
+            cut = pg.evaluate("RB.sigmaDump()"); nowp = cut["nowP"]
+            bad = 0; cmp_n = 0; nan_n = 0; lanes = 0; worst = 0.0; plotted_bad = 0
+            for lf, lc in zip(full["lanes"], cut["lanes"]):
+                lanes += 1; fm = {q[0]: q for q in lf["pts"]}
+                for q in lc["pts"]:
+                    if q[0] > nowp or q[0] not in fm: continue
+                    f = fm[q[0]]; cmp_n += 1
+                    sf, sc = f[2], q[2]
+                    if sf is None or sc is None or (isinstance(sf, float) and sf != sf) or (isinstance(sc, float) and sc != sc):
+                        nan_n += 1
+                        if not ((sf is None or sf != sf) and (sc is None or sc != sc)): bad += 1
+                        continue
+                    if sf != sc: bad += 1; worst = max(worst, abs(sf - sc))
+            # the plotted value uses the window start as its base, which moves when the data is truncated on multi-day windows;
+            # recover sigma_t from the plotted value and the indexed ratio, ln(ratio) / (value * sqrt(elapsed minutes)), and compare that
+            imp_n = 0; imp_bad = 0
+            for lf, lc in zip(full["lanes"], cut["lanes"]):
+                fm = {q[0]: q for q in lf["pts"]}; t0f = lf["pts"][0][1]; t0c = lc["pts"][0][1]
+                for q in lc["pts"]:
+                    if q[0] > nowp or q[0] not in fm: continue
+                    f = fm[q[0]]
+                    def implied(run, pt, t0):
+                        v, r = pt[4], pt[5]
+                        if v is None or r is None or v != v or r != r or not v or not r > 0: return None
+                        el = (pt[1] - t0) / 12
+                        return math.log(r) / (v * math.sqrt(el)) if el > 0 else None
+                    ia, ib = implied(full, f, t0f), implied(cut, q, t0c)
+                    if ia is None or ib is None: continue
+                    imp_n += 1
+                    if abs(ia - ib) > 1e-6 * max(1e-12, abs(ia)): imp_bad += 1
+            bad += imp_bad
+            ok = bad == 0 and cmp_n > 0
+            if not ok: FAILS.append(f"lookahead {level} {d}d k={k}: {bad} of {cmp_n} differ")
+            print(f"no-lookahead [{level}] {d}d: truncate at step {k} (nowP {nowp}):", "ok" if ok else "FAIL", f"{cmp_n} sigma_t values compared across {lanes} lanes, {imp_n} plotted values checked via implied sigma_t, {bad} differ, {nan_n} undrawn")
+            pg.evaluate("mv.setStep(4000)"); pg.wait_for_timeout(800)
+    pg.click("#modeBtns button[data-m=price]"); pg.wait_for_timeout(800)
     b.close()
 print("console errors/warnings:", errs if errs else "none"); print("hover link failures:", FAILS if FAILS else "none")

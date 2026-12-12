@@ -189,29 +189,49 @@ function laneValues(it, out) {   // value / value at the window start (1 = index
   let base = NaN; for (let n = 0; n < selN; n++) if (isFinite(out[n])) { base = out[n]; break; }
   for (let n = 0; n < selN; n++) out[n] = isFinite(out[n]) && base > 0 ? out[n] / base : NaN;
   it.ratio = Float32Array.from(out.subarray(0, selN));
-  const sg = sigmaOf(it); it.sigma = sg;
+  if (!it.sigT || it.sigT.length < selN) it.sigT = new Float64Array(selN + 64);
+  causalSigmas(it);
+  it.sigma = it.sigT[selN - 1];
   if (RB.mode === "sigma") {
-    for (let n = 0; n < selN; n++) { const el = (tauOf(selIdx[n]) - tauOf(selIdx[0])) / 12; out[n] = isFinite(out[n]) && out[n] > 0 && sg > 0 ? (el > 0 ? Math.log(out[n]) / (sg * Math.sqrt(el)) : 0) : NaN; } }
+    for (let n = 0; n < selN; n++) { const el = (tauOf(selIdx[n]) - tauOf(selIdx[0])) / 12, sg = it.sigT[n];
+      out[n] = isFinite(out[n]) && out[n] > 0 && sg > 0 ? (el > 0 ? Math.log(out[n]) / (sg * Math.sqrt(el)) : 0) : NaN; } }
 }
-// Std-dev mode. sigma = sample standard deviation (n - 1) of the series' 1-minute log returns over the selected window, sampled at every
-// 1-minute boundary inside the window (history is stored at 1-minute closes, today is sampled every 12th 5 s point), so the mix of 5 s and
-// decimated drawing never enters it. Plotted value at t = ln(P_t / P_start) / (sigma * sqrt(elapsed 1-minute intervals)).
+// Std-dev mode, strictly causal. For each drawn point t, sigma_t = sample standard deviation (n - 1) of the series' 1-minute log returns
+// over a trailing lookback that ends at t and is as long as the selected window (1 session on 1d, otherwise 1d/7d/14d/21d/28d sessions),
+// using history from before the window start where it exists, or a shorter expanding lookback where less exists.
+// Only completed 1-minute returns whose minute end is at or before t are used: a point inside a minute does not include that minute's
+// unfinished return, and the return of a completed minute uses only bars up to its end. Points with fewer than SIG_MIN returns are not drawn.
+// Sampled at every 1-minute boundary (history is stored at 1-minute closes, today at every 12th 5 s point), so the mix of 5 s and
+// decimated drawing never enters it. Plotted value at t = ln(P_t / P_start) / (sigma_t * sqrt(elapsed 1-minute intervals)).
+// Prefix sums of the returns and their squares make each sigma_t an O(log n) lookup.
+const SIG_MIN = 30;
 function priceOf(it, p) { const S = seriesOf(it); return S ? S[p] : pxAt(p, it.i); }
-function sigmaOf(it) {
-  const t0 = tauOf(selIdx[0]), t1 = tauOf(selIdx[selN - 1]), hi = selIdx[selN - 1];
-  let prev = NaN, sum = 0, sq = 0, n = 0, last = NaN;
-  for (let m = Math.ceil(t0 / 12) * 12; m <= t1; m += 12) {
-    const p = lastIdx(m, hi); if (p < 0) continue; let v = priceOf(it, p);
-    if (!isFinite(v) || v <= 0) v = last; if (!isFinite(v) || v <= 0) continue; last = v;
-    if (isFinite(prev)) { const r = Math.log(v / prev); sum += r; sq += r * r; n++; }
+function upperBound(arr, n, x) {   // number of arr[0..n) that are <= x
+  let lo = 0, hi = n; while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] <= x) lo = m + 1; else hi = m; } return lo; }
+function causalSigmas(it) {
+  const nowP = selIdx[selN - 1], tEnd = tauOf(nowP), lastM = Math.floor(tEnd / 12) * 12;
+  const ends = [], rs = []; let prev = NaN, last = NaN;
+  for (let m = 12; m <= lastM; m += 12) {
+    const p = lastIdx(m, nowP); if (p < 0) continue;
+    let v = priceOf(it, p); if (!isFinite(v) || v <= 0) v = last; if (!isFinite(v) || v <= 0) continue; last = v;
+    if (isFinite(prev) && prev > 0) { ends.push(m); rs.push(Math.log(v / prev)); }
     prev = v; }
-  if (n < 3) return NaN; const mean = sum / n; return Math.sqrt(Math.max(0, (sq - n * mean * mean) / (n - 1)));
+  const R = rs.length, ps = new Float64Array(R + 1), pq = new Float64Array(R + 1);
+  for (let j = 0; j < R; j++) { ps[j + 1] = ps[j] + rs[j]; pq[j + 1] = pq[j] + rs[j] * rs[j]; }
+  const Lb = RB.days * STEPS_DAY;   // lookback = the selected window length (1d: one full session), fixed, not the elapsed part of the window
+  it.sigN = new Int32Array(selN);
+  for (let n = 0; n < selN; n++) {
+    const t = tauOf(selIdx[n]), eLast = Math.floor(t / 12) * 12;
+    const hi = upperBound(ends, R, eLast), lo = upperBound(ends, R, t - Lb), cnt = hi - lo; it.sigN[n] = cnt;
+    if (cnt < SIG_MIN) { it.sigT[n] = NaN; continue; }
+    const sum = ps[hi] - ps[lo], sq = pq[hi] - pq[lo];
+    it.sigT[n] = Math.sqrt(Math.max(0, (sq - sum * sum / cnt) / (cnt - 1))); }
 }
-function sigmaNow(it) { return it.ratio && it.sigma > 0 ? (it.ratio[selN - 1] > 0 ? Math.log(it.ratio[selN - 1]) / (it.sigma * Math.sqrt(Math.max(1e-9, (tauOf(selIdx[selN - 1]) - tauOf(selIdx[0])) / 12))) : NaN) : NaN; }
+function sigmaNow(it) { return sigmaAt(it, selN - 1); }
 // sigma mode: an indexed price-ratio level of an owner maps to ln(level) / (sigma * sqrt(elapsed minutes to the newest point)),
 // i.e. the level expressed in the same window-start-to-now sigma units as the lane's latest point.
-function sigmaLevel(o, yl) { const it = o.lanes[0]; if (!it || !(it.sigma > 0) || !(yl > 0)) return NaN; const el = (tauOf(selIdx[selN - 1]) - tauOf(selIdx[0])) / 12; return el > 0 ? Math.log(yl) / (it.sigma * Math.sqrt(el)) : NaN; }
-function sigmaAt(it, k) { if (!(it.ratio && it.sigma > 0) || k < 0) return NaN; const r = it.ratio[k]; if (!(r > 0)) return NaN; const el = (tauOf(selIdx[k]) - tauOf(selIdx[0])) / 12; return el > 0 ? Math.log(r) / (it.sigma * Math.sqrt(el)) : 0; }
+function sigmaLevel(o, yl) { const it = o.lanes[0]; if (!it || !(it.sigT && it.sigT[selN - 1] > 0) || !(yl > 0)) return NaN; const sgN = it.sigT[selN - 1]; const el = (tauOf(selIdx[selN - 1]) - tauOf(selIdx[0])) / 12; return el > 0 ? Math.log(yl) / (sgN * Math.sqrt(el)) : NaN; }
+function sigmaAt(it, k) { if (!(it.ratio && it.sigT && it.sigT[k] > 0) || k < 0) return NaN; const r = it.ratio[k]; if (!(r > 0)) return NaN; const el = (tauOf(selIdx[k]) - tauOf(selIdx[0])) / 12; return el > 0 ? Math.log(r) / (it.sigT[k] * Math.sqrt(el)) : 0; }
 // turnover: bars of at least one minute along the time axis, and the volume profile by indexed price level
 function computeTurnover() {
   const ext = src => { let a = Infinity, b = -Infinity; for (const v of src) for (let n = 0; n < selN; n++) { const x = v[n]; if (isFinite(x)) { if (x < a) a = x; if (x > b) b = x; } } return [a, b]; };
@@ -269,13 +289,15 @@ function rebuild(recalcSel) {
       const y = yOf(v[k]), x = selX[k], o = (m * n + k) * 6;
       P[o] = x; P[o + 1] = y; P[o + 2] = it.z0; P[o + 3] = x; P[o + 4] = y; P[o + 5] = it.z1;
       C[o] = C[o + 3] = cr; C[o + 1] = C[o + 4] = cg; C[o + 2] = C[o + 5] = cb;
-      if (k > 0 && !(RB.splitOn && tauOf(selIdx[k - 1]) <= RB.tauCut && tauOf(selIdx[k]) > RB.tauCut)) { const q = li * 6; LP[q] = selX[k - 1]; LP[q + 1] = yOf(v[k - 1]) + 0.05; LP[q + 2] = it.z1; LP[q + 3] = x; LP[q + 4] = y + 0.05; LP[q + 5] = it.z1;
+      if (k > 0 && isFinite(v[k - 1]) && isFinite(v[k]) && !(RB.splitOn && tauOf(selIdx[k - 1]) <= RB.tauCut && tauOf(selIdx[k]) > RB.tauCut)) { const q = li * 6; LP[q] = selX[k - 1]; LP[q + 1] = yOf(v[k - 1]) + 0.05; LP[q + 2] = it.z1; LP[q + 3] = x; LP[q + 4] = y + 0.05; LP[q + 5] = it.z1;
         LC[q] = LC[q + 3] = lr; LC[q + 1] = LC[q + 4] = lg; LC[q + 2] = LC[q + 5] = lb; li++; }
     }
   }
   { const ind = new Uint32Array(M * (n - 1) * 6); let q = 0;
     for (let m = 0; m < M; m++) for (let k = 0; k < n - 1; k++) { if (RB.splitOn && tauOf(selIdx[k]) <= RB.tauCut && tauOf(selIdx[k + 1]) > RB.tauCut) continue;
-      const a = (m * n + k) * 2; ind[q++] = a; ind[q++] = a + 1; ind[q++] = a + 2; ind[q++] = a + 1; ind[q++] = a + 3; ind[q++] = a + 2; }
+      const a = (m * n + k) * 2;
+      if (!isFinite(vals[m][k]) || !isFinite(vals[m][k + 1])) { for (let z = 0; z < 6; z++) ind[q++] = a; continue; }   // undrawn (sigma not yet defined): degenerate quad keeps the per-lane quad count for picking
+      ind[q++] = a; ind[q++] = a + 1; ind[q++] = a + 2; ind[q++] = a + 1; ind[q++] = a + 3; ind[q++] = a + 2; }
     topGeo.setIndex(new THREE.BufferAttribute(ind.subarray(0, q), 1)); topGeo.setDrawRange(0, q); RB.idxN = n; RB.idxM = M; RB.quadsPerLane = q / 6 / M; }
   lineGeo.setDrawRange(0, li * 2);
   for (const a of [pos, col, lpos, lcol]) a.needsUpdate = true;
@@ -490,7 +512,7 @@ renderer.domElement.addEventListener("pointermove", ev => {
     (when ? "<tr><td>" + when[0] + "</td><td style='white-space:nowrap'>" + when[1] + "</td></tr>" : "") +
     "<tr><td>Index (" + wl + " start = 100)</td><td class=" + (it.ret >= 0 ? "pos" : "neg") + ">" + (isFinite(it.ret) ? (100 * (1 + it.ret)).toFixed(2) : "--") + (atK && it.ratio && isFinite(it.ratio[atK]) ? " <span style='color:#7f8aa0'>(at that time " + (100 * it.ratio[atK]).toFixed(2) + ")</span>" : "") + "</td></tr>" +
     (it.kind === "stock" && when && when[2] !== undefined ? "<tr><td>Price at that time</td><td>" + (isFinite(when[2]) ? when[2].toFixed(2) : "--") + "</td></tr>" : "") +
-    "<tr><td>Std devs (" + wl + " window)</td><td>" + (atK && isFinite(sigmaAt(it, atK)) ? sigmaAt(it, atK).toFixed(2) + " sigma at that time, " : "") + (isFinite(sigmaNow(it)) ? sigmaNow(it).toFixed(2) + " sigma latest" : "--") + (it.sigma > 0 ? " <span style='color:#7f8aa0'>(1-min sigma " + (it.sigma * 100).toFixed(3) + "%)</span>" : "") + "</td></tr>" +
+    "<tr><td>Std devs (" + wl + " window)</td><td>" + (atK && isFinite(sigmaAt(it, atK)) ? sigmaAt(it, atK).toFixed(2) + " sigma at that time, " : "") + (isFinite(sigmaNow(it)) ? sigmaNow(it).toFixed(2) + " sigma latest" : "--") + (it.sigT && (atK !== null && atK !== undefined && it.sigT[atK] > 0 || it.sigT[selN - 1] > 0) ? " <span style='color:#7f8aa0'>(causal 1-min sigma" + (atK !== null && atK !== undefined && it.sigT[atK] > 0 ? " at that time " + (it.sigT[atK] * 100).toFixed(3) + "%," : "") + (it.sigT[selN - 1] > 0 ? " latest " + (it.sigT[selN - 1] * 100).toFixed(3) + "%" : "") + ")</span>" : (atK !== null && atK !== undefined && it.sigN && it.sigN[atK] < 30 ? " <span style='color:#7f8aa0'>(fewer than 30 one-minute returns yet, not drawn)</span>" : "")) + "</td></tr>" +
     (it.kind === "stock" ? "<tr><td>Price</td><td>" + rowAt(RB.nowP)[it.i].toFixed(2) + "</td></tr><tr><td>Sub-industry</td><td>" + RB.subs[it.grp].name + "</td></tr>"
       : "<tr><td>Stocks</td><td>" + (it.kind === "sector" ? RB.sectors[it.ref].members.length : RB.subs[it.ref].members.length) + "</td></tr>") +
     "<tr><td>Mkt cap</td><td>" + fmtCap(capNow) + "</td></tr>" +
@@ -524,7 +546,7 @@ function updateCrumb() {
   const sb = document.getElementById("rbStocks"); if (sb) { sb.style.display = RB.level === "sector" ? "" : "none"; sb.textContent = RB.showStocks ? "Show: stocks by sub-industry" : "Show: sub-industries"; }
   const info = document.getElementById("rbInfo"), h = RB.meta && RB.meta.hist;
   info.textContent = (h ? h.sessions.length + " prior sessions at 1-min closes (" + h.sessions[0].day + " to " + h.sessions[h.sessions.length - 1].day + ") + today at 5 s, all from Massive 1 s bars. " : "No back-filled history: today only. ") +
-    (RB.mode === "sigma" ? "Std devs mode: each series is plotted as ln(P_t / P_start) / (sigma * sqrt(elapsed minutes)), where sigma is the sample standard deviation of that series' own 1-minute log returns (sampled at every 1-minute boundary, so the 5 s and decimated drawing rates do not affect it) over the selected window; recomputed as the window rolls. Sectors and sub-industries use their own index series. " : "") +
+    (RB.mode === "sigma" ? "Std devs mode (no lookahead): each series is plotted as ln(P_t / P_start) / (sigma_t * sqrt(elapsed minutes)), where sigma_t is the sample standard deviation of that series' own 1-minute log returns over a trailing lookback ending at t as long as the selected window (" + (RB.days === 1 ? "1 session" : RB.days + " sessions") + "), using earlier history where it exists and a shorter expanding lookback where less exists. Only completed 1-minute returns ending at or before t are used (sampled at 1-minute boundaries, so the 5 s and decimated drawing rates do not affect it), and a point stays undrawn until it has 30 returns. Sectors and sub-industries use their own index series. " : "") +
     (RB.days === 1 ? "1d: the viewed session at every 5 s close" + (RB.mode === "sigma" ? ", starting at the prior close. " : ", indexed to 100 at the prior close. ") : "Drawn: last hour at 5 s, older in " + BUCKET[RB.days] / 12 + "-min closes" + (RB.mode === "sigma" ? ". " : ", indexed to 100 at the window start (" + RB.days + " sessions). ")) +
     (RB.hasDv ? "Blue-tinted bars under each ribbon: dollar volume / market cap, % per hour (1-min or longer bars). Right end: the same turnover summed by index level over the window. " : "No volume in this data source. ") + newsInfo();
 }
@@ -572,6 +594,8 @@ RB.probeAt = (kind, m, q) => {   // like RB.probe, but the turnover bar nearest 
   for (const [, i] of order) { const q2 = rects[i]; for (const fy of [0.5, 0.25, 0.75, 0.9]) { const sc = project((q2[0] + q2[2]) / 2, q2[1] + (q2[3] - q2[1]) * fy, q2[4]); if (!sc) continue; const c = [sc[0] + r.left, sc[1] + r.top];
     const el = document.elementFromPoint(c[0], c[1]); if (el && el.closest(".lab")) continue; const h = pickAny({ clientX: c[0], clientY: c[1] }); if (h.lane === m && h.kind === "vol") return c; } }
   return null; };
+RB.sigmaDump = () => ({ days: RB.days, mode: RB.mode, nowP: RB.nowP, tauStart: RB.tauStart, tauNow: RB.tauNow,
+  lanes: RB.lanes.map((it, m) => ({ name: it.name, pts: Array.from({ length: selN }, (_, n) => [selIdx[n], tauOf(selIdx[n]), it.sigT ? it.sigT[n] : NaN, it.sigN ? it.sigN[n] : 0, vals[m][n], it.ratio ? it.ratio[n] : NaN]) })) });
 RB.newsScreen = k => { const h = RB.newsHit[k]; if (!h) return null; const [o, bar] = h, [zc, za, zb] = ownerZ(o), sc = project((bar[0] + bar[1]) / 2 + content.position.x, 0.4, zc + 0.2 * (zb - za)), r = wrap.getBoundingClientRect(); return sc ? [sc[0] + r.left, sc[1] + r.top] : null; };
 RB.headAnchor = headAnchor; RB.laneScreen = m => { const s = project(...headAnchor(m)), r = wrap.getBoundingClientRect(); return s ? [s[0] + r.left, s[1] + r.top] : [NaN, NaN]; };
 RB.laneClick = m => { const it = RB.lanes[m]; const s = project(selX[Math.floor(selN * 0.6)] + content.position.x, yOf(vals[m][Math.floor(selN * 0.6)]), (it.z0 + it.z1) / 2); const r = wrap.getBoundingClientRect(); return s ? [s[0] + r.left, s[1] + r.top] : null; };   // page coordinates

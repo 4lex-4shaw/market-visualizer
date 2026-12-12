@@ -72,15 +72,23 @@ The same metric engine runs on a recorded session (Replay) or on a stream of 1-s
   widens as the session runs rather than scrolling. The other windows are that many trading sessions of 5 s steps (4,680
   per full session) and scroll.
 - **Price / Std devs**: the toggle next to the window buttons switches the vertical axis. Price is the indexed view
-  (window start = 100). Std devs plots each series' move since the window start in units of its own volatility over the
-  selected window: ln(P_t / P_start) / (sigma * sqrt(elapsed minutes)), where sigma is the sample standard deviation (n - 1)
-  of that series' 1-minute log returns over the window. The returns are sampled at every 1-minute boundary (history is stored
-  at 1-minute closes, today at every 12th 5 s point, carrying the last price forward), so the mix of 5 s and decimated drawing
-  never enters sigma. The value is in units of the standard deviation expected for a move over the elapsed time under a
-  random walk with that volatility. Sectors and sub-industries use their own index series. Sigma and the window start are
-  recomputed on every rebuild, so the values follow the rolling window and the selected 1d to 28d window. Lane labels show
-  the latest sigma value, the back-wall axis shows sigma ticks, and the info line states the definition. The volume profile
-  bins stay binned by indexed level and are placed on the sigma axis at ln(level) / (sigma * sqrt(minutes to the newest point)).
+  (window start = 100). Std devs plots each series' move since the window start in units of its own volatility:
+  ln(P_t / P_start) / (sigma_t * sqrt(elapsed minutes)). sigma_t is strictly causal: it is the sample standard deviation (n - 1)
+  of that series' own 1-minute log returns over a trailing lookback that ends at t and is as long as the selected window
+  (one session on 1d, otherwise 7, 14, 21 or 28 sessions). The lookback uses history from before the window start where it
+  exists (history begins 2026-10-29) and is a shorter expanding lookback where less exists. Only completed 1-minute returns
+  whose minute end is at or before t are used, so a point inside a minute does not include that minute's unfinished return,
+  and each return uses only bars up to its end. A point with fewer than 30 returns is not drawn. The returns are sampled at
+  every 1-minute boundary (history is stored at 1-minute closes, today at every 12th 5 s point, carrying the last price
+  forward), so the mix of 5 s and decimated drawing never enters sigma. Prefix sums of the returns and their squares make
+  each lookup fast. Sectors and sub-industries use their own index series. Everything is recomputed on every rebuild, so the
+  values follow the rolling window, window changes and live ticks, and stay causal. Lane labels show the latest value, the
+  back-wall axis shows sigma ticks, the tooltip shows the value and the causal 1-minute sigma at the hovered time and latest,
+  and the info line states the definition. The volume profile bins stay binned by indexed level and are placed on the sigma
+  axis at ln(level) / (sigma_now * sqrt(minutes from the window start to the newest point)), using the causal sigma at the
+  newest point. scripts/check_ribbons.py includes a no-lookahead test: it records sigma_t, truncates the data at a random
+  step, recomputes, and checks that every sigma_t at or before that step is unchanged, at sector, sub-industry and stock
+  level on 1d, 7d and 28d.
 - **Cutoff split**: every lane (ribbon, turnover bars, news bars) has a physical gap of 6 units along the time axis at the
   boundary where the decimated history meets the full 5 s last hour. The cutoff is the last bucket end at or before one hour
   ago (exactly one hour ago on 1d). Short yellow ticks on each lane's tracks, dashed lines on the floor and the label
